@@ -1,0 +1,5547 @@
+/**
+ * ForgeBase 7" Touch-Terminal (v0.3.0 - App-Kachel-Launcher, Terminal-Kopplung & Geräteliste)
+ * ============================================================================================
+ * Hardware: Waveshare ESP32-S3-Touch-LCD-7 (800x480 RGB LCD, GT911 Touch, CH422G, PN532 an UART2)
+ * Framework: PlatformIO (pioarduino Arduino-ESP32 3.0.7 / IDF 5.1) + ESP32_Display_Panel + LVGL 8.3.11
+ *
+ * Features:
+ *  - App-Kachel-Startbildschirm (Geräte, NFC-Reader, Material-Vorschau, Einstellungen)
+ *  - Zahnrad-Menü oben rechts mit 3 Tabs: WLAN (inkl. Hidden SSID & Scan), ForgeBase (6-stelliger Kopplungs-Code), Energie (Display-Standby, WLAN-Sparmodus, Auto-Refresh)
+ *  - Geräteliste mit Live-Status, Kategorie, Fortschrittsbalken & Zeiten + Klick -> Detailansicht mit Filamentladung (Farbfeld, Material, Restmenge)
+ *  - PN532 NFC-Reader an UART2 (Serial0, GPIO 43/44) im eigenen Core-0-Task
+ */
+
+#include <Arduino.h>
+#include <ArduinoJson.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <Preferences.h>
+#include <Update.h>
+#include <esp_ota_ops.h>
+#include <esp_wifi.h>
+#include <ESP_Panel_Library.h>
+#include <lvgl.h>
+#include <vector>
+#include "fb_fonts_de.h"
+#include "pn532_uart.h"
+
+#define TERMINAL_FW_VERSION "0.5.0"
+
+// ============================================================
+// PERSISTENTE EINSTELLUNGEN (NVS / Preferences)
+// ============================================================
+struct TerminalConfig {
+  String wifiSsid       = "";
+  String wifiPass       = "";
+  bool wifiHidden       = false;
+  String fbHost         = "192.168.178.10";
+  uint16_t fbPort       = 8090;
+  String fbToken        = "";      // Dauerhafter Terminal-Token (fbt_...) aus Pairing
+  String fbTerminalName = "";      // Name des gekoppelten Terminals in ForgeBase
+  uint16_t screenOffSec = 120;     // 0 = Nie, 30, 60, 120, 300
+  uint8_t wifiPowerMode = 0;       // 0 = USB (Modem-Sleep), 1 = Akku (WLAN im Standby aus)
+  uint16_t autoRefreshSec = 30;    // 0 = Manuell, 10, 30, 60, 120
+  bool lightMode        = false;   // false = Dark Mode, true = Hell-Modus (Light Mode)
+  uint8_t brightnessPct = 100;     // 25..100 % Software-Helligkeits-Dimmer
+  bool rotate180        = false;   // false = Normal (0 Grad), true = Gedreht (180 Grad)
+};
+
+Preferences prefs;
+TerminalConfig cfg;
+
+// ============================================================
+// KONFIGURATION & DYNAMISCHE FARBPALETTE (Dark & Hell-Modus)
+// ============================================================
+#define SCREEN_W 800
+#define SCREEN_H 480
+
+static inline lv_color_t colBg()          { return cfg.lightMode ? lv_color_hex(0xF1F5F9) : lv_color_hex(0x0B1120); }
+static inline lv_color_t colCard()        { return cfg.lightMode ? lv_color_hex(0xFFFFFF) : lv_color_hex(0x111827); }
+static inline lv_color_t colCardDark()    { return cfg.lightMode ? lv_color_hex(0xE2E8F0) : lv_color_hex(0x0F172A); }
+static inline lv_color_t colBorder()      { return cfg.lightMode ? lv_color_hex(0xCBD5E1) : lv_color_hex(0x1E293B); }
+static inline lv_color_t colPressed()     { return cfg.lightMode ? lv_color_hex(0xDBEAFE) : lv_color_hex(0x1E293B); }
+static inline lv_color_t colText()        { return cfg.lightMode ? lv_color_hex(0x0F172A) : lv_color_hex(0xF8FAFC); }
+static inline lv_color_t colMuted()       { return cfg.lightMode ? lv_color_hex(0x475569) : lv_color_hex(0x94A3B8); }
+static inline lv_color_t colGreenText()   { return cfg.lightMode ? lv_color_hex(0x047857) : lv_color_hex(0x10B981); }
+static inline lv_color_t colAmberText()   { return cfg.lightMode ? lv_color_hex(0xB45309) : lv_color_hex(0xF59E0B); }
+static inline lv_color_t colRedText()     { return cfg.lightMode ? lv_color_hex(0xB91C1C) : lv_color_hex(0xEF4444); }
+static inline lv_color_t colPillGreenBg() { return cfg.lightMode ? lv_color_hex(0xD1FAE5) : lv_color_hex(0x064E3B); }
+static inline lv_color_t colPillRedBg()   { return cfg.lightMode ? lv_color_hex(0xFEE2E2) : lv_color_hex(0x450A0A); }
+static inline lv_color_t colPillBlueBg()  { return cfg.lightMode ? lv_color_hex(0xDBEAFE) : lv_color_hex(0x1E3A5F); }
+static inline lv_color_t colPillNeutBg()  { return cfg.lightMode ? lv_color_hex(0xE2E8F0) : lv_color_hex(0x1E293B); }
+
+#define COL_BG         colBg()
+#define COL_CARD       colCard()
+#define COL_CARD_DARK  colCardDark()
+#define COL_BORDER     colBorder()
+#define COL_PRESSED    colPressed()
+#define COL_TEXT       colText()
+#define COL_MUTED      colMuted()
+#define COL_WHITE      lv_color_hex(0xFFFFFF)
+#define COL_BLUE       lv_color_hex(0x2563EB)
+#define COL_GREEN      colGreenText()
+#define COL_AMBER      colAmberText()
+#define COL_RED        colRedText()
+#define COL_PURPLE     lv_color_hex(0x7C3AED)
+#define COL_SLATE      lv_color_hex(0x475569)
+
+// ============================================================
+// DATENMODELLE FUER GERAETELISTE & DETAILANSICHT
+// ============================================================
+struct TerminalDeviceSummary {
+  int id = 0;
+  String name;
+  String category;
+  String status;           // active | maintenance | broken | inactive
+  bool isOnline = false;
+  String liveStatus;       // printing | idle | paused | finished | aborted | offline | maintenance | broken | inactive
+  String liveStatusLabel;
+  String jobName;
+  int progressPercent = -1; // -1 = kein Fortschritt
+  String timeElapsed;
+  String timeRemaining;
+  String timeTotal;
+  int toolheadsCount = 1;
+  int loadedHeadsCount = 0;
+};
+
+struct TerminalFilamentSlot {
+  int headIndex = 0;
+  String code;
+  String label;
+  bool loaded = false;
+  String materialName;
+  String brand;
+  String categoryName;
+  String colorName;
+  String colorHex;
+  String unitLabel;
+  String unitNumber;
+  float remainingAmount = -1.0f;
+  float initialAmount = -1.0f;
+  int remainingPercent = -1;
+};
+
+struct TerminalDeviceDetail {
+  bool valid = false;
+  int id = 0;
+  String name;
+  String category;
+  String manufacturer;
+  String model;
+  String location;
+  String status;
+  bool isOnline = false;
+  String liveStatus;
+  String liveStatusLabel;
+  String jobName;
+  int progressPercent = -1;
+  String timeElapsed;
+  String timeRemaining;
+  String timeTotal;
+  float nozzleTemp = -999.0f;
+  float bedTemp = -999.0f;
+  int toolheadsCount = 1;
+  std::vector<TerminalFilamentSlot> slots;
+};
+
+struct TerminalMaterialSummary {
+  int id = 0;
+  String name;
+  String brand;
+  String categoryName;
+  String colorName;
+  String colorHex;
+  String unitLabel;
+  float stock = 0.0f;
+  float minStock = 0.0f;
+  int stockPercent = 0;
+  bool isLow = false;
+  bool isBelowMin = false;
+  int unitsCount = 0;
+  int firstUnitId = 0;
+};
+
+struct TerminalMaterialUnitRow {
+  int unitId = 0;
+  String unitNumber;
+  String label;
+  float remainingAmount = 0.0f;
+  float initialAmount = 0.0f;
+  int remainingPercent = 0;
+  String status;
+  String statusLabel;
+  String storageLocation;
+  bool hasNfc = false;
+  String assignedDeviceName;
+  String assignedHeadCode;
+};
+
+struct TerminalMaterialUnitsView {
+  bool valid = false;
+  int id = 0;
+  String name;
+  String brand;
+  String categoryName;
+  String colorName;
+  String colorHex;
+  String unitLabel;
+  float stock = 0.0f;
+  std::vector<TerminalMaterialUnitRow> units;
+};
+
+struct TerminalUnitDetail {
+  bool valid = false;
+  int unitId = 0;
+  int materialId = 0;
+  String unitNumber;
+  String label;
+  String materialName;
+  String brand;
+  String categoryName;
+  String colorName;
+  String colorHex;
+  String unitLabel;
+  float remainingAmount = 0.0f;
+  float initialAmount = 0.0f;
+  int remainingPercent = 0;
+  String status;
+  String statusLabel;
+  String storageLocation;
+  String nfcCode;
+  bool hasNfc = false;
+  int assignedDeviceId = 0;
+  String assignedDeviceName;
+  String assignedHeadCode;
+  int nozzleMin = 0;
+  int nozzleMax = 0;
+  int bedTemp = 0;
+  bool canWrite = false;
+};
+
+struct TerminalFreeUnitRow {
+  int unitId = 0;
+  String unitNumber;
+  String materialName;
+  String brand;
+  String categoryName;
+  String colorHex;
+  float remainingAmount = 0.0f;
+  String unitLabel;
+};
+
+// ============================================================
+// HARDWARE & DISPLAY-ZUSTAND
+// ============================================================
+ESP_Panel *panel = nullptr;
+static lv_disp_draw_buf_t draw_buf;
+static lv_color_t *buf1 = nullptr;
+static lv_color_t *buf2 = nullptr;
+
+static uint32_t lastActivityMs = 0;
+static bool screenIsSleeping = false;
+static bool swallowTouchUntilRelease = false;
+
+enum ActiveScreenId : uint8_t {
+  SCR_HOME = 0,
+  SCR_DEVICES,
+  SCR_DEVICE_DETAIL,
+  SCR_MATERIALS,
+  SCR_MATERIAL_UNITS,
+  SCR_UNIT_DETAIL,
+  SCR_NFC_ASSIGN,
+  SCR_NFC,
+  SCR_SETTINGS
+};
+static ActiveScreenId activeScreen = SCR_HOME;
+
+// ============================================================
+// ASYNCHRONER NETZWERK-WORKER (Core 0 -> UI Core 1)
+// ============================================================
+enum NetJobType : uint8_t {
+  NET_JOB_NONE = 0,
+  NET_JOB_WIFI_CONNECT,
+  NET_JOB_BACKEND_TEST,
+  NET_JOB_PAIR_TERMINAL,
+  NET_JOB_WIFI_SCAN,
+  NET_JOB_SILENT_RECONNECT,
+  NET_JOB_FETCH_DEVICES,
+  NET_JOB_FETCH_DEVICE_DETAIL,
+  NET_JOB_FETCH_MATERIALS,
+  NET_JOB_FETCH_MATERIAL_UNITS,
+  NET_JOB_FETCH_UNIT_DETAIL,
+  NET_JOB_NFC_LOOKUP,
+  NET_JOB_UNIT_ACTION,
+  NET_JOB_OTA_CHECK,
+  NET_JOB_OTA_INSTALL
+};
+
+enum StatusTone : uint8_t {
+  TONE_MUTED = 0,
+  TONE_GREEN,
+  TONE_AMBER,
+  TONE_RED
+};
+
+struct NetSharedState {
+  SemaphoreHandle_t mtx = nullptr;
+  bool busy = false;
+  bool dirty = false;
+  bool scanReady = false;
+  bool pairCompleted = false;
+  bool devicesReady = false;
+  bool deviceDetailReady = false;
+  bool materialsReady = false;
+  bool materialUnitsReady = false;
+  bool unitDetailReady = false;
+  bool nfcLookupReady = false;
+  bool unitActionReady = false;
+
+  // Aktiver + nachgelagerter Job (verhindert, dass Klicks waehrend eines laufenden Requests verschluckt werden!)
+  TerminalConfig jobCfg;
+  NetJobType pendingJob = NET_JOB_NONE;
+  String jobPairingCode = "";
+  int jobDeviceId = 0;
+
+  bool hasQueuedJob = false;
+  TerminalConfig queuedCfg;
+  NetJobType queuedJob = NET_JOB_NONE;
+  String queuedPairingCode = "";
+  int queuedDeviceId = 0;
+  bool queuedUpdateSettingsLabel = false;
+
+  // Rueckmeldungen an die UI
+  String settingsStatus = "";
+  StatusTone settingsTone = TONE_MUTED;
+  bool updateSettingsLabel = false;
+
+  bool lastBackendOk = false;
+  String pairedTokenResult = "";
+  String pairedNameResult = "";
+
+  // Geräteliste & Detail-Ergebnisse
+  String devicesError = "";
+  std::vector<TerminalDeviceSummary> devices;
+  uint32_t devicesUpdatedMs = 0;
+
+  String detailError = "";
+  TerminalDeviceDetail detail;
+
+  // Material-, Spulen- & NFC-Ergebnisse
+  String materialsError = "";
+  std::vector<TerminalMaterialSummary> materials;
+  int materialsTotalCount = 0;
+  int materialsLowCount = 0;
+  uint32_t materialsUpdatedMs = 0;
+
+  String materialUnitsError = "";
+  TerminalMaterialUnitsView materialUnits;
+
+  String unitDetailError = "";
+  TerminalUnitDetail unitDetail;
+
+  bool nfcLookupFound = false;
+  String nfcLookupUid = "";
+  String nfcLookupError = "";
+  bool nfcLookupCanWrite = false;
+  std::vector<TerminalFreeUnitRow> nfcFreeUnits;
+
+  bool unitActionOk = false;
+  bool unitActionDeleted = false;
+  String unitActionMessage = "";
+
+  // WLAN-Scan
+  std::vector<String> scannedSsids;
+  std::vector<String> scannedLabels;
+
+  // OTA-Update-Status
+  bool otaDirty = false;
+  bool otaBusy = false;
+  bool otaUpdateAvailable = false;
+  int otaProgressPct = 0;
+  String otaLatestVersion = "";
+  String otaReleaseNotes = "";
+  uint32_t otaSizeBytes = 0;
+  String otaStatusText = "Noch nicht geprüft.";
+  StatusTone otaTone = TONE_MUTED;
+};
+
+static NetSharedState netState;
+
+// ============================================================
+// ASYNCHRONER NFC-WORKER (PN532 auf UART2 / Serial0, Core 0)
+// ============================================================
+struct NfcSharedState {
+  SemaphoreHandle_t mtx = nullptr;
+  bool dirty = false;
+  bool reinitRequested = false;
+
+  bool readerReady = false;
+  String readerInfo = "Initialisiere PN532 auf UART2 (GPIO 43/44)...";
+
+  bool hasTag = false;
+  bool cardOnReader = false;
+  uint32_t scanCount = 0;
+  uint32_t lastScanMs = 0;
+  PN532TagInfo lastTag;
+};
+
+static NfcSharedState nfcState;
+static PN532Uart pn532(Serial0);
+
+// ============================================================
+// UI-ELEMENTE (Referenzen)
+// ============================================================
+static lv_obj_t *scrHome = nullptr;
+static lv_obj_t *scrDevices = nullptr;
+static lv_obj_t *scrDeviceDetail = nullptr;
+static lv_obj_t *scrMaterials = nullptr;
+static lv_obj_t *scrMaterialUnits = nullptr;
+static lv_obj_t *scrUnitDetail = nullptr;
+static lv_obj_t *scrNfcAssign = nullptr;
+static lv_obj_t *scrNfc = nullptr;
+static lv_obj_t *scrSettings = nullptr;
+
+// Home Header-Pills & Kachel-Untertitel
+static lv_obj_t *pillNfc = nullptr;
+static lv_obj_t *lblNfcBadge = nullptr;
+static lv_obj_t *pillWifi = nullptr;
+static lv_obj_t *lblWifiBadge = nullptr;
+static lv_obj_t *pillBackend = nullptr;
+static lv_obj_t *lblBackendBadge = nullptr;
+static lv_obj_t *lblTileDevicesSub = nullptr;
+static lv_obj_t *lblTileMaterialSub = nullptr;
+static lv_obj_t *lblTileNfcSub = nullptr;
+static lv_obj_t *lblHomeFooter = nullptr;
+
+// Material-, Spulen- & NFC-Zuweisung UI
+static lv_obj_t *lblMaterialsStatus = nullptr;
+static lv_obj_t *contMaterialsList = nullptr;
+static lv_obj_t *btnMatFilterAll = nullptr;
+static lv_obj_t *btnMatFilterLow = nullptr;
+static bool materialsLowOnly = false;
+static std::vector<TerminalMaterialSummary> uiMaterials;
+
+static lv_obj_t *lblMatUnitsTitle = nullptr;
+static lv_obj_t *contMatUnitsList = nullptr;
+static std::vector<TerminalMaterialUnitRow> uiMatUnits;
+static int selectedMaterialId = 0;
+
+static lv_obj_t *lblUnitDetailTitle = nullptr;
+static lv_obj_t *lblUnitActionFeedback = nullptr;
+static lv_obj_t *contUnitDetailBody = nullptr;
+static lv_obj_t *unitModalOverlay = nullptr;
+static lv_obj_t *unitWeightTa = nullptr;
+static lv_obj_t *unitWeightKb = nullptr;
+static int selectedUnitId = 0;
+static ActiveScreenId unitDetailBackTarget = SCR_MATERIALS;
+static TerminalUnitDetail uiUnitDetail;
+
+static lv_obj_t *lblNfcAssignTitle = nullptr;
+static lv_obj_t *contNfcAssignBody = nullptr;
+static String pendingAssignNfcUid = "";
+static std::vector<TerminalFreeUnitRow> uiFreeUnits;
+
+// Hintergrund-NFC-Toast auf lv_layer_top()
+static lv_obj_t *nfcToastBox = nullptr;
+static lv_obj_t *nfcToastLbl = nullptr;
+static uint32_t nfcToastHideAtMs = 0;
+static uint32_t lastHandledNfcScanCount = 0;
+
+// Geräteliste UI
+static lv_obj_t *lblDevicesStatus = nullptr;
+static lv_obj_t *contDevicesList = nullptr;
+static uint32_t lastDevicesAutoRefreshMs = 0;
+static int selectedDeviceId = 0;
+static std::vector<TerminalDeviceSummary> uiDevices;
+
+// Gerätedetail UI
+static lv_obj_t *lblDetailTitle = nullptr;
+static lv_obj_t *lblDetailStatus = nullptr;
+static lv_obj_t *contDetailBody = nullptr;
+
+// NFC-Screen UI
+static lv_obj_t *lblNfcReaderInfo = nullptr;
+static lv_obj_t *boxNfcTag = nullptr;
+static lv_obj_t *lblNfcUid = nullptr;
+static lv_obj_t *lblNfcMeta = nullptr;
+static lv_obj_t *lblNfcExtra = nullptr;
+
+// Settings UI
+static lv_obj_t *taSsid = nullptr;
+static lv_obj_t *taPass = nullptr;
+static lv_obj_t *cbHiddenWifi = nullptr;
+static lv_obj_t *taHost = nullptr;
+static lv_obj_t *taPort = nullptr;
+static lv_obj_t *taPairCode = nullptr;
+static lv_obj_t *lblPairInfo = nullptr;
+static lv_obj_t *ddSleepDelay = nullptr;
+static lv_obj_t *ddWifiPower = nullptr;
+static lv_obj_t *ddAutoRefresh = nullptr;
+static lv_obj_t *ddThemeMode = nullptr;
+static lv_obj_t *ddRotation = nullptr;
+static lv_obj_t *sliderBrightness = nullptr;
+static lv_obj_t *lblBrightnessVal = nullptr;
+static lv_obj_t *lblSettingsStatus = nullptr;
+static lv_obj_t *lblOtaCurrent = nullptr;
+static lv_obj_t *lblOtaLatest = nullptr;
+static lv_obj_t *lblOtaStatus = nullptr;
+static lv_obj_t *lblOtaNotes = nullptr;
+static lv_obj_t *barOtaProgress = nullptr;
+static lv_obj_t *btnOtaCheck = nullptr;
+static lv_obj_t *btnOtaInstall = nullptr;
+static uint8_t g_dimLevel = 12; // 0..12 (12 = 100%, Zero-Lag IRAM RGB565 Dimmer)
+static bool g_rotate180 = false;
+static bool pendingThemeRebuild = false;
+
+// Vollbild-Eingabe-Editor (QWERTZ)
+static lv_obj_t *editorOverlay = nullptr;
+static lv_obj_t *editorTitleLbl = nullptr;
+static lv_obj_t *editorTa = nullptr;
+static lv_obj_t *editorKb = nullptr;
+static lv_obj_t *editorBtnTogglePass = nullptr;
+static lv_obj_t *editorLblTogglePass = nullptr;
+static lv_obj_t *editorTargetTa = nullptr;
+
+// WLAN-Scan-Auswahl-Overlay
+static lv_obj_t *wifiScanModal = nullptr;
+static std::vector<String> uiScannedSsids;
+
+// Deutsches QWERTZ-Tastaturlayout
+#define FB_KB_BTN(w) (LV_BTNMATRIX_CTRL_POPOVER | (w))
+
+static const char *qwertz_kb_map_lc[] = {
+  "1#", "q", "w", "e", "r", "t", "z", "u", "i", "o", "p", LV_SYMBOL_BACKSPACE, "\n",
+  "ABC", "a", "s", "d", "f", "g", "h", "j", "k", "l", LV_SYMBOL_NEW_LINE, "\n",
+  "_", "-", "y", "x", "c", "v", "b", "n", "m", ".", ",", ":", "\n",
+  LV_SYMBOL_KEYBOARD, LV_SYMBOL_LEFT, " ", LV_SYMBOL_RIGHT, LV_SYMBOL_OK, ""
+};
+
+static const char *qwertz_kb_map_uc[] = {
+  "1#", "Q", "W", "E", "R", "T", "Z", "U", "I", "O", "P", LV_SYMBOL_BACKSPACE, "\n",
+  "abc", "A", "S", "D", "F", "G", "H", "J", "K", "L", LV_SYMBOL_NEW_LINE, "\n",
+  "_", "-", "Y", "X", "C", "V", "B", "N", "M", ".", ",", ":", "\n",
+  LV_SYMBOL_KEYBOARD, LV_SYMBOL_LEFT, " ", LV_SYMBOL_RIGHT, LV_SYMBOL_OK, ""
+};
+
+static const lv_btnmatrix_ctrl_t qwertz_kb_ctrl_map[] = {
+  LV_KEYBOARD_CTRL_BTN_FLAGS | 5, FB_KB_BTN(4), FB_KB_BTN(4), FB_KB_BTN(4), FB_KB_BTN(4), FB_KB_BTN(4), FB_KB_BTN(4), FB_KB_BTN(4), FB_KB_BTN(4), FB_KB_BTN(4), FB_KB_BTN(4), LV_BTNMATRIX_CTRL_CHECKED | 7,
+  LV_KEYBOARD_CTRL_BTN_FLAGS | 6, FB_KB_BTN(3), FB_KB_BTN(3), FB_KB_BTN(3), FB_KB_BTN(3), FB_KB_BTN(3), FB_KB_BTN(3), FB_KB_BTN(3), FB_KB_BTN(3), FB_KB_BTN(3), LV_BTNMATRIX_CTRL_CHECKED | 7,
+  LV_BTNMATRIX_CTRL_CHECKED | FB_KB_BTN(1), LV_BTNMATRIX_CTRL_CHECKED | FB_KB_BTN(1), FB_KB_BTN(1), FB_KB_BTN(1), FB_KB_BTN(1), FB_KB_BTN(1), FB_KB_BTN(1), FB_KB_BTN(1), FB_KB_BTN(1), LV_BTNMATRIX_CTRL_CHECKED | FB_KB_BTN(1), LV_BTNMATRIX_CTRL_CHECKED | FB_KB_BTN(1), LV_BTNMATRIX_CTRL_CHECKED | FB_KB_BTN(1),
+  LV_KEYBOARD_CTRL_BTN_FLAGS | 2, LV_BTNMATRIX_CTRL_CHECKED | 2, 6, LV_BTNMATRIX_CTRL_CHECKED | 2, LV_KEYBOARD_CTRL_BTN_FLAGS | 2
+};
+
+// ============================================================
+// HILFSFUNKTIONEN (FARBEN, UMLAUTE FUER LVGL-ASCII-FONT)
+// ============================================================
+static lv_color_t toneToColor(StatusTone t) {
+  switch (t) {
+    case TONE_GREEN: return COL_GREEN;
+    case TONE_AMBER: return COL_AMBER;
+    case TONE_RED:   return COL_RED;
+    default:         return COL_MUTED;
+  }
+}
+
+// Behaelt echte deutsche Umlaute & Sonderzeichen (ueber fb_font_de_* gerendert!)
+static String toLvglText(const String &src) {
+  return src;
+}
+
+static lv_color_t parseHexColor(const String &hexStr, lv_color_t fallback) {
+  String s = hexStr;
+  s.trim();
+  if (s.startsWith("#")) s = s.substring(1);
+  if (s.length() != 6) return fallback;
+  uint32_t val = (uint32_t)strtoul(s.c_str(), nullptr, 16);
+  return lv_color_hex(val);
+}
+
+static lv_color_t liveStatusColor(const String &mode) {
+  if (mode == "printing")    return COL_BLUE;
+  if (mode == "idle" || mode == "finished") return COL_GREEN;
+  if (mode == "paused" || mode == "maintenance") return COL_AMBER;
+  if (mode == "aborted" || mode == "broken") return COL_RED;
+  return COL_MUTED;
+}
+
+static String masterStatusLabel(const String &st) {
+  if (st == "active")      return "Aktiv";
+  if (st == "maintenance") return "Wartung";
+  if (st == "broken")      return "Defekt";
+  if (st == "inactive")    return "Inaktiv";
+  return st;
+}
+
+static String formatAutoRefreshLabel(uint16_t sec) {
+  if (sec == 0) return "Manuell";
+  if (sec < 60) return String(sec) + "s";
+  return String(sec / 60) + "m";
+}
+
+// ============================================================
+// EINSTELLUNGEN LADEN / SPEICHERN (NVS / Preferences)
+// ============================================================
+void loadConfig() {
+  prefs.begin("forgebase", true);
+  cfg.wifiSsid       = prefs.getString("wifi_ssid", "");
+  cfg.wifiPass       = prefs.getString("wifi_pass", "");
+  cfg.wifiHidden     = prefs.getBool("wifi_hidden", false);
+  cfg.fbHost         = prefs.getString("fb_host", "192.168.178.10");
+  cfg.fbPort         = prefs.getUShort("fb_port", 8090);
+  cfg.fbToken        = prefs.getString("fb_token", "");
+  cfg.fbTerminalName = prefs.getString("fb_tname", "");
+  cfg.screenOffSec   = prefs.getUShort("sleep_sec", 120);
+  cfg.wifiPowerMode  = prefs.getUChar("wifi_pm", 0);
+  cfg.autoRefreshSec = prefs.getUShort("auto_ref", 30);
+  cfg.lightMode      = prefs.getBool("light_mode", false);
+  cfg.brightnessPct  = prefs.getUChar("bright_pct", 100);
+  if (cfg.brightnessPct < 25 || cfg.brightnessPct > 100) cfg.brightnessPct = 100;
+  cfg.rotate180      = prefs.getBool("rot_180", false);
+  prefs.end();
+}
+
+void saveConfig() {
+  prefs.begin("forgebase", false);
+  if (prefs.getString("wifi_ssid", "") != cfg.wifiSsid)           prefs.putString("wifi_ssid", cfg.wifiSsid);
+  if (prefs.getString("wifi_pass", "") != cfg.wifiPass)           prefs.putString("wifi_pass", cfg.wifiPass);
+  if (prefs.getBool("wifi_hidden", false) != cfg.wifiHidden)      prefs.putBool("wifi_hidden", cfg.wifiHidden);
+  if (prefs.getString("fb_host", "") != cfg.fbHost)               prefs.putString("fb_host", cfg.fbHost);
+  if (prefs.getUShort("fb_port", 0) != cfg.fbPort)                prefs.putUShort("fb_port", cfg.fbPort);
+  if (prefs.getString("fb_token", "") != cfg.fbToken)             prefs.putString("fb_token", cfg.fbToken);
+  if (prefs.getString("fb_tname", "") != cfg.fbTerminalName)      prefs.putString("fb_tname", cfg.fbTerminalName);
+  if (prefs.getUShort("sleep_sec", 999) != cfg.screenOffSec)      prefs.putUShort("sleep_sec", cfg.screenOffSec);
+  if (prefs.getUChar("wifi_pm", 99) != cfg.wifiPowerMode)         prefs.putUChar("wifi_pm", cfg.wifiPowerMode);
+  if (prefs.getUShort("auto_ref", 999) != cfg.autoRefreshSec)     prefs.putUShort("auto_ref", cfg.autoRefreshSec);
+  if (prefs.getBool("light_mode", false) != cfg.lightMode)        prefs.putBool("light_mode", cfg.lightMode);
+  if (prefs.getUChar("bright_pct", 255) != cfg.brightnessPct)     prefs.putUChar("bright_pct", cfg.brightnessPct);
+  if (prefs.getBool("rot_180", false) != cfg.rotate180)           prefs.putBool("rot_180", cfg.rotate180);
+  prefs.end();
+}
+
+static void applyRotation180(bool rot) {
+  if (rot != g_rotate180) {
+    g_rotate180 = rot;
+    if (lv_scr_act()) lv_obj_invalidate(lv_scr_act());
+    if (lv_layer_top()) lv_obj_invalidate(lv_layer_top());
+  }
+}
+
+static uint8_t pctToDimLevel(uint8_t pct) {
+  if (pct < 25) pct = 25;
+  if (pct >= 100) return 12;
+  uint8_t lvl = (uint8_t)(((uint16_t)(pct - 25) * 12 + 37) / 75);
+  if (lvl > 11) lvl = 11;
+  return lvl;
+}
+
+static void applyBrightnessOverlay(uint8_t pct) {
+  uint8_t newLevel = pctToDimLevel(pct);
+  if (newLevel != g_dimLevel) {
+    g_dimLevel = newLevel;
+    if (lv_scr_act()) lv_obj_invalidate(lv_scr_act());
+    if (lv_layer_top()) lv_obj_invalidate(lv_layer_top());
+  }
+}
+
+// ============================================================
+// VORWAERTSDEKLARATIONEN
+// ============================================================
+bool enqueueNetJob(NetJobType job, bool updateSettingsUi, const String &pairCode = "", int deviceId = 0);
+void updateHomeStatusUI();
+void updateNfcUI();
+static void updateOtaUI();
+void renderDevicesListUI();
+void renderDeviceDetailUI();
+void renderMaterialsListUI();
+void renderMaterialUnitsUI();
+void renderUnitDetailUI();
+void renderNfcAssignUI();
+void openSettingsScreen(uint16_t tabIndex = 0);
+void openDevicesScreen();
+void openDeviceDetailScreen(int deviceId, const String &initialTitle);
+void openMaterialsScreen();
+void openMaterialUnitsScreen(int materialId, const String &initialTitle);
+void openUnitDetailScreen(int unitId, const String &initialTitle, ActiveScreenId backTarget);
+void openNfcAssignScreen();
+void openNfcScreen();
+void openHomeScreen();
+void showNfcToast(const String &msg, lv_color_t accentCol, uint32_t durationMs = 2500);
+
+// ============================================================
+// DISPLAY-BACKLIGHT & STANDBY (ENERGIESPAREN)
+// ============================================================
+void setBacklight(bool on) {
+  if (!panel) return;
+  auto *bl = panel->getBacklight();
+  if (bl) {
+    if (on) bl->on();
+    else bl->off();
+    return;
+  }
+  auto *exp = panel->getExpander();
+  if (exp) {
+    exp->digitalWrite(2, on ? HIGH : LOW);
+  }
+}
+
+void wakeScreen() {
+  lastActivityMs = millis();
+  if (screenIsSleeping) {
+    screenIsSleeping = false;
+    setBacklight(true);
+    if (WiFi.getMode() != WIFI_OFF) {
+      WiFi.setSleep(false);
+      esp_wifi_set_ps(WIFI_PS_NONE);
+    }
+    if (cfg.wifiPowerMode == 1 && cfg.wifiSsid.length() > 0 && WiFi.status() != WL_CONNECTED) {
+      enqueueNetJob(NET_JOB_SILENT_RECONNECT, false);
+    }
+  }
+}
+
+void enterScreenSleep() {
+  if (screenIsSleeping) return;
+  screenIsSleeping = true;
+  setBacklight(false);
+  if (cfg.wifiPowerMode == 1) {
+    WiFi.disconnect(true, false);
+    WiFi.mode(WIFI_OFF);
+  } else {
+    if (WiFi.getMode() != WIFI_OFF) {
+      esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+    }
+  }
+}
+
+// ============================================================
+// LVGL DISPLAY & TOUCH CALLBACKS
+// ============================================================
+// Ultrafaster 2-Pixel-SWAR RGB565-Dimmer direkt im IRAM (kein LVGL-Alpha-Overlay-Lag!)
+static void IRAM_ATTR dimRgb565Buffer(uint16_t *px, uint32_t count, uint8_t level) {
+  if (level >= 12 || count == 0) return;
+  uint32_t *p32 = (uint32_t *)px;
+  uint32_t pairs = count >> 1;
+
+  #define FB_DIM_LOOP32(EXPR)                                    \
+    do {                                                         \
+      for (uint32_t i = 0; i < pairs; i++) {                     \
+        uint32_t p = p32[i];                                     \
+        p32[i] = (EXPR);                                         \
+      }                                                          \
+      if (count & 1U) {                                          \
+        uint32_t p = px[count - 1];                              \
+        px[count - 1] = (uint16_t)(EXPR);                        \
+      }                                                          \
+    } while (0)
+
+  switch (level) {
+    case 0:  FB_DIM_LOOP32(((p >> 2) & 0x39E739E7U)); break;                                          // ~25%
+    case 1:  FB_DIM_LOOP32((((p >> 2) & 0x39E739E7U) + ((p >> 4) & 0x08610861U))); break;             // ~31%
+    case 2:  FB_DIM_LOOP32((((p >> 1) & 0x7BEF7BEFU) - ((p >> 3) & 0x18E318E3U))); break;             // ~38%
+    case 3:  FB_DIM_LOOP32((((p >> 1) & 0x7BEF7BEFU) - ((p >> 4) & 0x08610861U))); break;             // ~44%
+    case 4:  FB_DIM_LOOP32(((p >> 1) & 0x7BEF7BEFU)); break;                                          // ~50%
+    case 5:  FB_DIM_LOOP32((((p >> 1) & 0x7BEF7BEFU) + ((p >> 4) & 0x08610861U))); break;             // ~56%
+    case 6:  FB_DIM_LOOP32((((p >> 1) & 0x7BEF7BEFU) + ((p >> 3) & 0x18E318E3U))); break;             // ~63%
+    case 7:  FB_DIM_LOOP32((p - ((p >> 2) & 0x39E739E7U) - ((p >> 4) & 0x08610861U))); break;         // ~69%
+    case 8:  FB_DIM_LOOP32((p - ((p >> 2) & 0x39E739E7U))); break;                                    // ~75%
+    case 9:  FB_DIM_LOOP32((p - ((p >> 3) & 0x18E318E3U) - ((p >> 4) & 0x08610861U))); break;         // ~81%
+    case 10: FB_DIM_LOOP32((p - ((p >> 3) & 0x18E318E3U))); break;                                    // ~88%
+    case 11: FB_DIM_LOOP32((p - ((p >> 4) & 0x08610861U))); break;                                    // ~94%
+    default: break;
+  }
+
+  #undef FB_DIM_LOOP32
+}
+
+// Ultrafaste 180-Grad-Drehung in-place im internen SRAM (32-Bit 2-Pixel-Swap, ~1,5 ms fuer Vollbild!)
+static void IRAM_ATTR reverseRgb565Buffer180(uint16_t *px, uint32_t count) {
+  if (count <= 1) return;
+  if ((count & 1U) == 0U && (((uintptr_t)px & 3U) == 0U)) {
+    uint32_t *lo = (uint32_t *)px;
+    uint32_t *hi = lo + (count >> 1) - 1;
+    while (lo < hi) {
+      uint32_t a = *lo;
+      uint32_t b = *hi;
+      *lo++ = (b << 16) | (b >> 16);
+      *hi-- = (a << 16) | (a >> 16);
+    }
+    if (lo == hi) {
+      uint32_t m = *lo;
+      *lo = (m << 16) | (m >> 16);
+    }
+    return;
+  }
+  uint16_t *lo = px;
+  uint16_t *hi = px + count - 1;
+  while (lo < hi) {
+    uint16_t tmp = *lo;
+    *lo++ = *hi;
+    *hi-- = tmp;
+  }
+}
+
+void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color_p) {
+  if (panel && panel->getLcd()) {
+    uint16_t w = (uint16_t)(area->x2 - area->x1 + 1);
+    uint16_t h = (uint16_t)(area->y2 - area->y1 + 1);
+    uint32_t count = (uint32_t)w * (uint32_t)h;
+    if (g_dimLevel < 12) {
+      dimRgb565Buffer((uint16_t *)color_p, count, g_dimLevel);
+    }
+    if (g_rotate180) {
+      reverseRgb565Buffer180((uint16_t *)color_p, count);
+      int dstX = SCREEN_W - 1 - (int)area->x2;
+      int dstY = SCREEN_H - 1 - (int)area->y2;
+      panel->getLcd()->drawBitmap(dstX, dstY, w, h, (const uint8_t *)color_p);
+    } else {
+      panel->getLcd()->drawBitmap(area->x1, area->y1, w, h, (const uint8_t *)color_p);
+    }
+  }
+  lv_disp_flush_ready(disp);
+}
+
+void my_touchpad_read(lv_indev_drv_t *indev_drv, lv_indev_data_t *data) {
+  if (!panel || !panel->getTouch()) {
+    data->state = LV_INDEV_STATE_REL;
+    return;
+  }
+  ESP_PanelTouchPoint point;
+  int read_touch_result = panel->getTouch()->readPoints(&point, 1);
+  bool pressed = (read_touch_result > 0);
+
+  if (pressed) {
+    if (screenIsSleeping) {
+      wakeScreen();
+      swallowTouchUntilRelease = true;
+      data->state = LV_INDEV_STATE_REL;
+      return;
+    }
+    if (swallowTouchUntilRelease) {
+      data->state = LV_INDEV_STATE_REL;
+      return;
+    }
+    lastActivityMs = millis();
+    data->state = LV_INDEV_STATE_PR;
+    int px = (int)point.x;
+    int py = (int)point.y;
+    if (px < 0) px = 0; else if (px >= SCREEN_W) px = SCREEN_W - 1;
+    if (py < 0) py = 0; else if (py >= SCREEN_H) py = SCREEN_H - 1;
+    if (g_rotate180) {
+      data->point.x = (lv_coord_t)(SCREEN_W - 1 - px);
+      data->point.y = (lv_coord_t)(SCREEN_H - 1 - py);
+    } else {
+      data->point.x = (lv_coord_t)px;
+      data->point.y = (lv_coord_t)py;
+    }
+  } else {
+    swallowTouchUntilRelease = false;
+    data->state = LV_INDEV_STATE_REL;
+  }
+}
+
+// ============================================================
+// NETZWERK-WORKER (CORE 0 - BLOCKIERT NIEMALS DIE UI)
+// ============================================================
+static void workerSetSettingsStatus(const String &msg, StatusTone tone) {
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+    if (netState.updateSettingsLabel) {
+      netState.settingsStatus = msg;
+      netState.settingsTone = tone;
+    }
+    netState.dirty = true;
+    xSemaphoreGive(netState.mtx);
+  }
+}
+
+static String buildForgeBaseUrl(const TerminalConfig &c) {
+  String host = c.fbHost;
+  host.trim();
+  if (host.startsWith("http://") || host.startsWith("https://")) {
+    return host;
+  }
+  if (c.fbPort == 80 || c.fbPort == 0) {
+    return "http://" + host;
+  }
+  return "http://" + host + ":" + String(c.fbPort);
+}
+
+static void workerConfigureWifiRadio(const TerminalConfig &c) {
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
+
+  wifi_country_t country = {};
+  memcpy(country.cc, "DE", 3);
+  country.schan = 1;
+  country.nchan = 13;
+  country.policy = WIFI_COUNTRY_POLICY_MANUAL;
+  esp_wifi_set_country(&country);
+
+  WiFi.setAutoReconnect(true);
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+  WiFi.setMinSecurity(c.wifiPass.length() > 0 ? WIFI_AUTH_WPA_PSK : WIFI_AUTH_OPEN);
+  WiFi.setSleep(false);
+  esp_wifi_set_ps(WIFI_PS_NONE);
+}
+
+static bool workerFindHiddenAp(const String &targetSsid, int32_t &outChannel, uint8_t outBssid[6]) {
+  wifi_scan_config_t scanCfg = {};
+  scanCfg.ssid = (uint8_t *)targetSsid.c_str();
+  scanCfg.bssid = nullptr;
+  scanCfg.channel = 0;
+  scanCfg.show_hidden = true;
+  scanCfg.scan_type = WIFI_SCAN_TYPE_ACTIVE;
+  scanCfg.scan_time.active.min = 120;
+  scanCfg.scan_time.active.max = 260;
+
+  if (esp_wifi_scan_start(&scanCfg, true) != ESP_OK) return false;
+
+  uint16_t apCount = 0;
+  esp_wifi_scan_get_ap_num(&apCount);
+  if (apCount == 0) return false;
+
+  uint16_t maxRec = apCount > 16 ? 16 : apCount;
+  wifi_ap_record_t *recs = (wifi_ap_record_t *)malloc(maxRec * sizeof(wifi_ap_record_t));
+  if (!recs) return false;
+
+  bool found = false;
+  int8_t bestRssi = -127;
+  if (esp_wifi_scan_get_ap_records(&maxRec, recs) == ESP_OK) {
+    for (uint16_t i = 0; i < maxRec; i++) {
+      String recSsid = String((const char *)recs[i].ssid);
+      if (recSsid == targetSsid || (recSsid.length() == 0 && maxRec == 1)) {
+        if (recs[i].rssi > bestRssi) {
+          bestRssi = recs[i].rssi;
+          outChannel = recs[i].primary;
+          memcpy(outBssid, recs[i].bssid, 6);
+          found = true;
+        }
+      }
+    }
+  }
+  free(recs);
+  return found;
+}
+
+static String workerDescribeWifiError() {
+  wl_status_t st = WiFi.status();
+  if (st == WL_NO_SSID_AVAIL) return "SSID nicht gefunden (2,4 GHz / Hidden-Haken?)";
+  if (st == WL_CONNECT_FAILED) return "Passwort / Verschlüsselung abgelehnt";
+  return "WLAN fehlgeschlagen (SSID/Passwort prüfen)";
+}
+
+static bool workerWaitForWifi(uint32_t timeoutMs, const String &prefix) {
+  uint32_t start = millis();
+  uint32_t lastSec = 999;
+  while (WiFi.status() != WL_CONNECTED && (millis() - start) < timeoutMs) {
+    uint32_t sec = (millis() - start) / 1000;
+    if (sec != lastSec && prefix.length() > 0) {
+      lastSec = sec;
+      workerSetSettingsStatus(prefix + " (" + String(sec + 1) + "s)", TONE_MUTED);
+    }
+    vTaskDelay(pdMS_TO_TICKS(120));
+  }
+  return WiFi.status() == WL_CONNECTED;
+}
+
+static bool workerConnectWifi(const TerminalConfig &c, bool forceReconnect, bool verbose) {
+  if (c.wifiSsid.length() == 0) {
+    if (verbose) workerSetSettingsStatus("Bitte zuerst WLAN-Daten eintragen.", TONE_AMBER);
+    return false;
+  }
+  if (!forceReconnect && WiFi.status() == WL_CONNECTED && WiFi.SSID() == c.wifiSsid) {
+    return true;
+  }
+
+  workerConfigureWifiRadio(c);
+  if (forceReconnect) {
+    WiFi.disconnect(false, false);
+    vTaskDelay(pdMS_TO_TICKS(150));
+  }
+
+  const char *passArg = c.wifiPass.length() > 0 ? c.wifiPass.c_str() : nullptr;
+
+  if (c.wifiHidden) {
+    if (verbose) workerSetSettingsStatus("Suche unsichtbares WLAN...", TONE_MUTED);
+    int32_t ch = 0;
+    uint8_t bssid[6] = {0};
+    if (workerFindHiddenAp(c.wifiSsid, ch, bssid)) {
+      WiFi.begin(c.wifiSsid.c_str(), passArg, ch, bssid, true);
+      if (workerWaitForWifi(10000, verbose ? ("Verbinde (Kanal " + String(ch) + ")...") : "")) return true;
+      WiFi.disconnect(false, false);
+      vTaskDelay(pdMS_TO_TICKS(150));
+      WiFi.begin(c.wifiSsid.c_str(), passArg, ch);
+      return workerWaitForWifi(8000, verbose ? "Verbinde mit WLAN..." : "");
+    }
+    WiFi.begin(c.wifiSsid.c_str(), passArg);
+    return workerWaitForWifi(9000, verbose ? "Verbinde mit WLAN..." : "");
+  }
+
+  WiFi.begin(c.wifiSsid.c_str(), passArg);
+  if (workerWaitForWifi(9000, verbose ? "Verbinde mit WLAN..." : "")) return true;
+
+  if (verbose) workerSetSettingsStatus("Suche verstecktes WLAN...", TONE_MUTED);
+  WiFi.disconnect(false, false);
+  vTaskDelay(pdMS_TO_TICKS(150));
+  int32_t ch = 0;
+  uint8_t bssid[6] = {0};
+  if (workerFindHiddenAp(c.wifiSsid, ch, bssid)) {
+    WiFi.begin(c.wifiSsid.c_str(), passArg, ch, bssid, true);
+    if (workerWaitForWifi(9000, verbose ? ("Verbinde (Kanal " + String(ch) + ")...") : "")) return true;
+  }
+  return WiFi.status() == WL_CONNECTED;
+}
+
+static String workerDescribeHttpError(int code) {
+  int rssi = (WiFi.status() == WL_CONNECTED) ? WiFi.RSSI() : 0;
+  String sig = (rssi < 0) ? (" (" + String(rssi) + " dBm)") : "";
+  switch (code) {
+    case HTTPC_ERROR_CONNECTION_REFUSED:
+      return "ForgeBase nicht erreichbar: Verb. abgelehnt" + sig;
+    case HTTPC_ERROR_READ_TIMEOUT:
+      return "ForgeBase Zeitüberschreitung (Timeout)" + sig;
+    case HTTPC_ERROR_CONNECTION_LOST:
+      return "Verbindung zu ForgeBase getrennt" + sig;
+    case HTTPC_ERROR_NOT_CONNECTED:
+      return "Keine Verbindung zu ForgeBase" + sig;
+    default:
+      return "ForgeBase nicht erreichbar (Code " + String(code) + ")" + sig;
+  }
+}
+
+// Stabiler HTTP-Helper: HTTP/1.0 (kein Chunked-Hang), TCP_NODELAY, WIFI_PS_NONE & Auto-Retry inkl. Zombie-WLAN-Heal
+static bool workerHttpRequest(
+    const TerminalConfig &c,
+    bool isPost,
+    const String &url,
+    const String &token,
+    const String &reqBody,
+    int &outCode,
+    String &outBody,
+    uint16_t timeoutMs = 10000) {
+  outCode = -1;
+  outBody = "";
+
+  const int maxAttempts = 3;
+  for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (WiFi.status() != WL_CONNECTED) {
+      if (!workerConnectWifi(c, false, false)) {
+        outCode = HTTPC_ERROR_NOT_CONNECTED;
+        return false;
+      }
+    }
+    WiFi.setSleep(false);
+    esp_wifi_set_ps(WIFI_PS_NONE);
+
+    WiFiClient client;
+    client.setNoDelay(true);
+
+    HTTPClient http;
+    http.useHTTP10(true);
+    http.setReuse(false);
+    http.setConnectTimeout(5000);
+    http.setTimeout(timeoutMs);
+
+    if (!http.begin(client, url)) {
+      outCode = -99;
+      return false;
+    }
+    if (isPost) {
+      http.addHeader("Content-Type", "application/json");
+    }
+    if (token.length() > 0) {
+      http.addHeader("X-Terminal-Token", token);
+    }
+    http.addHeader("X-Terminal-Firmware", TERMINAL_FW_VERSION);
+
+    int code = isPost ? http.POST(reqBody) : http.GET();
+    String body = (code > 0) ? http.getString() : "";
+    http.end();
+    client.stop();
+
+    outCode = code;
+    outBody = body;
+
+    if (code > 0) {
+      return true;
+    }
+
+    Serial.printf("[HTTP] Versuch %d/%d fehlgeschlagen (%s): code=%d rssi=%d\n",
+                  attempt, maxAttempts, url.c_str(), code, WiFi.RSSI());
+
+    // Bei POST nur wiederholen, wenn der Request den Server sicher noch nicht erreicht hat!
+    bool safeToRetry = !isPost ||
+                       code == HTTPC_ERROR_CONNECTION_REFUSED ||
+                       code == HTTPC_ERROR_SEND_HEADER_FAILED ||
+                       code == HTTPC_ERROR_NOT_CONNECTED;
+    if (!safeToRetry || attempt >= maxAttempts) {
+      return true;
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(250));
+    // Nach dem 2. Fehlversuch: moegliche Zombie-WLAN-Verbindung frisch aufbauen
+    if (attempt == 2) {
+      Serial.println("[HTTP] Erzwinge WLAN-Reconnect vor letztem Versuch...");
+      workerConnectWifi(c, true, false);
+      vTaskDelay(pdMS_TO_TICKS(200));
+    }
+  }
+  return true;
+}
+
+static void workerPairTerminal(const TerminalConfig &c, const String &pairCode) {
+  String cleanCode = pairCode;
+  cleanCode.trim();
+  cleanCode.replace(" ", "");
+  cleanCode.replace("-", "");
+  if (cleanCode.length() < 4) {
+    workerSetSettingsStatus("Bitte 6-stelligen Kopplungs-Code eingeben.", TONE_AMBER);
+    return;
+  }
+  if (!workerConnectWifi(c, false, true)) {
+    workerSetSettingsStatus(workerDescribeWifiError(), TONE_RED);
+    return;
+  }
+
+  String url = buildForgeBaseUrl(c) + "/api/terminal/pair";
+  workerSetSettingsStatus("Kopple mit ForgeBase...", TONE_MUTED);
+
+  JsonDocument reqDoc;
+  reqDoc["pairing_code"] = cleanCode;
+  reqDoc["firmware_version"] = TERMINAL_FW_VERSION;
+  String reqBody;
+  serializeJson(reqDoc, reqBody);
+
+  int code = -1;
+  String body;
+  if (!workerHttpRequest(c, true, url, "", reqBody, code, body, 8000)) {
+    workerSetSettingsStatus("Ungültige Server-Adresse.", TONE_RED);
+    return;
+  }
+
+  if (code != 200) {
+    JsonDocument errDoc;
+    String detail;
+    if (body.length() > 0 && deserializeJson(errDoc, body) == DeserializationError::Ok) {
+      detail = toLvglText(errDoc["detail"] | "");
+    }
+    if (detail.length() > 0) {
+      workerSetSettingsStatus(detail, TONE_RED);
+    } else if (code < 0) {
+      workerSetSettingsStatus(workerDescribeHttpError(code), TONE_RED);
+    } else {
+      workerSetSettingsStatus("Kopplung fehlgeschlagen (HTTP " + String(code) + ")", TONE_RED);
+    }
+    return;
+  }
+
+  JsonDocument resDoc;
+  if (deserializeJson(resDoc, body) != DeserializationError::Ok) {
+    workerSetSettingsStatus("Antwort vom Server ungültig.", TONE_RED);
+    return;
+  }
+
+  String newToken = resDoc["token"] | "";
+  String termName = toLvglText(resDoc["terminal_name"] | "Terminal");
+  if (newToken.length() == 0) {
+    workerSetSettingsStatus("Kein Token vom Server erhalten.", TONE_RED);
+    return;
+  }
+
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+    netState.pairedTokenResult = newToken;
+    netState.pairedNameResult = termName;
+    netState.pairCompleted = true;
+    netState.lastBackendOk = true;
+    netState.settingsStatus = "Gekoppelt: " + termName;
+    netState.settingsTone = TONE_GREEN;
+    netState.dirty = true;
+    xSemaphoreGive(netState.mtx);
+  }
+}
+
+static void workerTestBackend(const TerminalConfig &c) {
+  if (!workerConnectWifi(c, false, true)) {
+    if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+      netState.lastBackendOk = false;
+      xSemaphoreGive(netState.mtx);
+    }
+    workerSetSettingsStatus(workerDescribeWifiError(), TONE_RED);
+    return;
+  }
+
+  String baseUrl = buildForgeBaseUrl(c);
+  workerSetSettingsStatus("Prüfe ForgeBase...", TONE_MUTED);
+
+  int code = -1;
+  String healthBody;
+  uint32_t t0 = millis();
+  if (!workerHttpRequest(c, false, baseUrl + "/health", "", "", code, healthBody, 6000)) {
+    workerSetSettingsStatus("Ungültige Server-URL.", TONE_RED);
+    return;
+  }
+  uint32_t ms = millis() - t0;
+
+  if (code != 200) {
+    if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+      netState.lastBackendOk = false;
+      xSemaphoreGive(netState.mtx);
+    }
+    workerSetSettingsStatus(code < 0 ? workerDescribeHttpError(code) : ("HTTP " + String(code)), TONE_RED);
+    return;
+  }
+
+  if (c.fbToken.length() == 0) {
+    if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+      netState.lastBackendOk = true;
+      xSemaphoreGive(netState.mtx);
+    }
+    workerSetSettingsStatus("Server OK (" + String(ms) + " ms) - noch nicht gekoppelt", TONE_AMBER);
+    return;
+  }
+
+  int sc = -1;
+  String sBody;
+  if (workerHttpRequest(c, false, baseUrl + "/api/terminal/status", c.fbToken, "", sc, sBody, 6000)) {
+    if (sc == 200) {
+      JsonDocument doc;
+      String tName = c.fbTerminalName;
+      if (deserializeJson(doc, sBody) == DeserializationError::Ok) {
+        tName = toLvglText(doc["terminal_name"] | tName.c_str());
+      }
+      if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+        netState.lastBackendOk = true;
+        if (tName.length() > 0 && tName != c.fbTerminalName) {
+          netState.pairedNameResult = tName;
+          netState.pairedTokenResult = c.fbToken;
+          netState.pairCompleted = true;
+        }
+        xSemaphoreGive(netState.mtx);
+      }
+      workerSetSettingsStatus("Verbunden (" + String(ms) + " ms) | " + tName, TONE_GREEN);
+      return;
+    } else {
+      if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+        netState.lastBackendOk = false;
+        xSemaphoreGive(netState.mtx);
+      }
+      if (sc < 0) workerSetSettingsStatus(workerDescribeHttpError(sc), TONE_RED);
+      else workerSetSettingsStatus(sc == 403 ? "Gerät in ForgeBase gesperrt!" : "Token ungültig - neu koppeln!", TONE_RED);
+      return;
+    }
+  }
+}
+
+static void workerFetchDevices(const TerminalConfig &c) {
+  auto fail = [&](const String &errMsg) {
+    if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+      netState.devicesError = errMsg;
+      netState.devicesReady = true;
+      netState.dirty = true;
+      xSemaphoreGive(netState.mtx);
+    }
+  };
+
+  if (c.fbToken.length() == 0) {
+    fail("NOT_PAIRED");
+    return;
+  }
+  if (!workerConnectWifi(c, false, false)) {
+    fail("Kein WLAN - bitte Einstellungen prüfen.");
+    return;
+  }
+
+  int code = -1;
+  String body;
+  if (!workerHttpRequest(c, false, buildForgeBaseUrl(c) + "/api/terminal/devices", c.fbToken, "", code, body, 10000)) {
+    fail("Ungültige ForgeBase-Adresse.");
+    return;
+  }
+
+  if (code != 200) {
+    if (code == 401) { fail("Token ungültig - bitte neu koppeln."); return; }
+    if (code == 403) { fail("Zugriff in ForgeBase gesperrt / fehlende Freigabe."); return; }
+    fail(code < 0 ? workerDescribeHttpError(code) : ("Server-Fehler HTTP " + String(code)));
+    return;
+  }
+
+  JsonDocument doc;
+  DeserializationError jErr = deserializeJson(doc, body);
+  if (jErr) {
+    fail("JSON-Fehler beim Lesen der Geräte.");
+    return;
+  }
+
+  std::vector<TerminalDeviceSummary> list;
+  JsonArray arr = doc["devices"].as<JsonArray>();
+  for (JsonObject obj : arr) {
+    TerminalDeviceSummary d;
+    d.id               = obj["id"] | 0;
+    d.name             = toLvglText(obj["name"] | "Unbenannt");
+    d.category         = toLvglText(obj["category"] | "");
+    d.status           = obj["status"] | "active";
+    d.isOnline         = obj["is_online"] | false;
+    d.liveStatus       = obj["live_status"] | "offline";
+    d.liveStatusLabel  = toLvglText(obj["live_status_label"] | "Offline");
+    d.jobName          = toLvglText(obj["job_name"] | "");
+    d.progressPercent  = obj["progress_percent"].isNull() ? -1 : (obj["progress_percent"] | -1);
+    d.timeElapsed      = toLvglText(obj["time_elapsed_text"] | "");
+    d.timeRemaining    = toLvglText(obj["time_remaining_text"] | "");
+    d.timeTotal        = toLvglText(obj["time_total_text"] | "");
+    d.toolheadsCount   = obj["toolheads_count"] | 1;
+    d.loadedHeadsCount = obj["loaded_heads_count"] | 0;
+    list.push_back(d);
+  }
+
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+    netState.devices = list;
+    netState.devicesError = "";
+    netState.devicesUpdatedMs = millis();
+    netState.lastBackendOk = true;
+    netState.devicesReady = true;
+    netState.dirty = true;
+    xSemaphoreGive(netState.mtx);
+  }
+}
+
+static void workerFetchDeviceDetail(const TerminalConfig &c, int deviceId) {
+  auto fail = [&](const String &errMsg) {
+    if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+      netState.detail = TerminalDeviceDetail();
+      netState.detailError = errMsg;
+      netState.deviceDetailReady = true;
+      netState.dirty = true;
+      xSemaphoreGive(netState.mtx);
+    }
+  };
+
+  if (c.fbToken.length() == 0) {
+    fail("Gerät ist nicht gekoppelt.");
+    return;
+  }
+  if (!workerConnectWifi(c, false, false)) {
+    fail("Kein WLAN.");
+    return;
+  }
+
+  int code = -1;
+  String body;
+  String url = buildForgeBaseUrl(c) + "/api/terminal/devices/" + String(deviceId);
+  if (!workerHttpRequest(c, false, url, c.fbToken, "", code, body, 10000)) {
+    fail("Ungültige URL.");
+    return;
+  }
+
+  if (code != 200) {
+    fail(code < 0 ? workerDescribeHttpError(code) : ("Fehler HTTP " + String(code)));
+    return;
+  }
+
+  JsonDocument doc;
+  if (deserializeJson(doc, body) != DeserializationError::Ok) {
+    fail("JSON-Fehler bei Gerätedetails.");
+    return;
+  }
+
+  TerminalDeviceDetail det;
+  det.valid           = true;
+  det.id              = doc["id"] | deviceId;
+  det.name            = toLvglText(doc["name"] | "");
+  det.category        = toLvglText(doc["category"] | "");
+  det.manufacturer    = toLvglText(doc["manufacturer"] | "");
+  det.model           = toLvglText(doc["model"] | "");
+  det.location        = toLvglText(doc["location"] | "");
+  det.status          = doc["status"] | "active";
+  det.isOnline        = doc["is_online"] | false;
+  det.liveStatus      = doc["live_status"] | "offline";
+  det.liveStatusLabel = toLvglText(doc["live_status_label"] | "Offline");
+  det.jobName         = toLvglText(doc["job_name"] | "");
+  det.progressPercent = doc["progress_percent"].isNull() ? -1 : (doc["progress_percent"] | -1);
+  det.timeElapsed     = toLvglText(doc["time_elapsed_text"] | "");
+  det.timeRemaining   = toLvglText(doc["time_remaining_text"] | "");
+  det.timeTotal       = toLvglText(doc["time_total_text"] | "");
+  if (!doc["nozzle_temp"].isNull()) det.nozzleTemp = doc["nozzle_temp"] | -999.0f;
+  if (!doc["bed_temp"].isNull())    det.bedTemp    = doc["bed_temp"] | -999.0f;
+  det.toolheadsCount  = doc["toolheads_count"] | 1;
+
+  JsonArray slotsArr = doc["slots"].as<JsonArray>();
+  for (JsonObject sObj : slotsArr) {
+    TerminalFilamentSlot sl;
+    sl.headIndex        = sObj["head_index"] | 0;
+    sl.code             = toLvglText(sObj["code"] | "T0");
+    sl.label            = toLvglText(sObj["label"] | "Kopf 1");
+    sl.loaded           = sObj["loaded"] | false;
+    sl.materialName     = toLvglText(sObj["material_name"] | "");
+    sl.brand            = toLvglText(sObj["brand"] | "");
+    sl.categoryName     = toLvglText(sObj["category_name"] | "");
+    sl.colorName        = toLvglText(sObj["color"] | "");
+    sl.colorHex         = sObj["color_hex"] | "";
+    sl.unitLabel        = toLvglText(sObj["unit_label"] | "g");
+    sl.unitNumber       = toLvglText(sObj["unit_number"] | "");
+    if (!sObj["remaining_amount"].isNull()) sl.remainingAmount = sObj["remaining_amount"] | -1.0f;
+    if (!sObj["initial_amount"].isNull())   sl.initialAmount   = sObj["initial_amount"] | -1.0f;
+    if (!sObj["remaining_percent"].isNull()) sl.remainingPercent = sObj["remaining_percent"] | -1;
+    det.slots.push_back(sl);
+  }
+
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+    netState.detail = det;
+    netState.detailError = "";
+    netState.lastBackendOk = true;
+    netState.deviceDetailReady = true;
+    netState.dirty = true;
+    xSemaphoreGive(netState.mtx);
+  }
+}
+
+static void workerRunWifiScan(const TerminalConfig &c) {
+  workerSetSettingsStatus("Suche 2,4-GHz-WLANs...", TONE_MUTED);
+  workerConfigureWifiRadio(c);
+
+  int n = WiFi.scanNetworks(false, false);
+  std::vector<String> ssids;
+  std::vector<String> labels;
+  for (int i = 0; i < n; i++) {
+    String s = WiFi.SSID(i);
+    if (s.length() == 0) continue;
+    bool dup = false;
+    for (const auto &e : ssids) { if (e == s) { dup = true; break; } }
+    if (dup) continue;
+    ssids.push_back(s);
+    labels.push_back(s + "   (" + String(WiFi.RSSI(i)) + " dBm, K" + String(WiFi.channel(i)) + ")");
+  }
+  WiFi.scanDelete();
+
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+    netState.scannedSsids = ssids;
+    netState.scannedLabels = labels;
+    netState.settingsStatus = "";
+    netState.scanReady = true;
+    netState.dirty = true;
+    xSemaphoreGive(netState.mtx);
+  }
+}
+
+static TerminalUnitDetail parseUnitDetailFromJson(JsonObject obj) {
+  TerminalUnitDetail u;
+  u.valid              = true;
+  u.unitId             = obj["unit_id"] | 0;
+  u.materialId         = obj["material_id"] | 0;
+  u.unitNumber         = obj["unit_number"] | "#1";
+  u.label              = obj["label"] | "";
+  u.materialName       = obj["material_name"] | "";
+  u.brand              = obj["brand"] | "";
+  u.categoryName       = obj["category_name"] | "";
+  u.colorName          = obj["color"] | "";
+  u.colorHex           = obj["color_hex"] | "";
+  u.unitLabel          = obj["unit_label"] | "g";
+  u.remainingAmount    = obj["remaining_amount"] | 0.0f;
+  u.initialAmount      = obj["initial_amount"] | 0.0f;
+  u.remainingPercent   = obj["remaining_percent"] | 0;
+  u.status             = obj["status"] | "sealed";
+  u.statusLabel        = obj["status_label"] | "OVP";
+  u.storageLocation    = obj["storage_location"] | "";
+  u.nfcCode            = obj["nfc_code"] | "";
+  u.hasNfc             = obj["has_nfc"] | false;
+  u.assignedDeviceId   = obj["assigned_device_id"] | 0;
+  u.assignedDeviceName = obj["assigned_device_name"] | "";
+  u.assignedHeadCode   = obj["assigned_head_code"] | "";
+  u.nozzleMin          = obj["nozzle_temp_min"] | 0;
+  u.nozzleMax          = obj["nozzle_temp_max"] | 0;
+  u.bedTemp            = obj["bed_temp"] | 0;
+  u.canWrite           = obj["can_write"] | false;
+  return u;
+}
+
+static void workerFetchMaterials(const TerminalConfig &c, bool lowOnly) {
+  auto fail = [&](const String &errMsg) {
+    if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+      netState.materialsError = errMsg;
+      netState.materialsReady = true;
+      netState.dirty = true;
+      xSemaphoreGive(netState.mtx);
+    }
+  };
+
+  if (c.fbToken.length() == 0) { fail("NOT_PAIRED"); return; }
+  if (!workerConnectWifi(c, false, false)) { fail("Kein WLAN - bitte Einstellungen prüfen."); return; }
+
+  int code = -1;
+  String body;
+  String url = buildForgeBaseUrl(c) + "/api/terminal/materials" + (lowOnly ? "?low_only=true" : "");
+  if (!workerHttpRequest(c, false, url, c.fbToken, "", code, body, 10000)) {
+    fail("Ungültige Server-URL."); return;
+  }
+
+  if (code != 200) {
+    if (code == 403) { fail("Freigabe 'Materialbestand lesen' nicht aktiviert."); return; }
+    fail(code < 0 ? workerDescribeHttpError(code) : ("Fehler HTTP " + String(code)));
+    return;
+  }
+
+  JsonDocument doc;
+  if (deserializeJson(doc, body) != DeserializationError::Ok) {
+    fail("JSON-Fehler bei Materialliste.");
+    return;
+  }
+
+  std::vector<TerminalMaterialSummary> list;
+  JsonArray arr = doc["materials"].as<JsonArray>();
+  for (JsonObject o : arr) {
+    TerminalMaterialSummary m;
+    m.id           = o["id"] | 0;
+    m.name         = o["name"] | "";
+    m.brand        = o["brand"] | "";
+    m.categoryName = o["category_name"] | "";
+    m.colorName    = o["color"] | "";
+    m.colorHex     = o["color_hex"] | "";
+    m.unitLabel    = o["unit_label"] | "g";
+    m.stock        = o["stock"] | 0.0f;
+    m.minStock     = o["min_stock"] | 0.0f;
+    m.stockPercent = o["stock_percent"] | 0;
+    m.isLow        = o["is_low"] | false;
+    m.isBelowMin   = o["is_below_min"] | false;
+    m.unitsCount   = o["units_count"] | 0;
+    m.firstUnitId  = o["first_unit_id"] | 0;
+    list.push_back(m);
+  }
+
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+    netState.materials = list;
+    netState.materialsTotalCount = doc["total_count"] | (int)list.size();
+    netState.materialsLowCount   = doc["low_count"] | 0;
+    netState.materialsError = "";
+    netState.materialsUpdatedMs = millis();
+    netState.lastBackendOk = true;
+    netState.materialsReady = true;
+    netState.dirty = true;
+    xSemaphoreGive(netState.mtx);
+  }
+}
+
+static void workerFetchMaterialUnits(const TerminalConfig &c, int materialId) {
+  auto fail = [&](const String &errMsg) {
+    if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+      netState.materialUnits = TerminalMaterialUnitsView();
+      netState.materialUnitsError = errMsg;
+      netState.materialUnitsReady = true;
+      netState.dirty = true;
+      xSemaphoreGive(netState.mtx);
+    }
+  };
+
+  if (c.fbToken.length() == 0) { fail("Nicht gekoppelt."); return; }
+  if (!workerConnectWifi(c, false, false)) { fail("Kein WLAN."); return; }
+
+  int code = -1;
+  String body;
+  if (!workerHttpRequest(c, false, buildForgeBaseUrl(c) + "/api/terminal/materials/" + String(materialId), c.fbToken, "", code, body, 10000)) {
+    fail("Ungültige URL."); return;
+  }
+
+  if (code != 200) {
+    fail(code < 0 ? workerDescribeHttpError(code) : ("Fehler HTTP " + String(code)));
+    return;
+  }
+
+  JsonDocument doc;
+  if (deserializeJson(doc, body) != DeserializationError::Ok) {
+    fail("JSON-Fehler bei Spulenliste."); return;
+  }
+
+  TerminalMaterialUnitsView v;
+  v.valid        = true;
+  v.id           = doc["id"] | materialId;
+  v.name         = doc["name"] | "";
+  v.brand        = doc["brand"] | "";
+  v.categoryName = doc["category_name"] | "";
+  v.colorName    = doc["color"] | "";
+  v.colorHex     = doc["color_hex"] | "";
+  v.unitLabel    = doc["unit_label"] | "g";
+  v.stock        = doc["stock"] | 0.0f;
+
+  JsonArray arr = doc["units"].as<JsonArray>();
+  for (JsonObject o : arr) {
+    TerminalMaterialUnitRow r;
+    r.unitId             = o["unit_id"] | 0;
+    r.unitNumber         = o["unit_number"] | "#1";
+    r.label              = o["label"] | "";
+    r.remainingAmount    = o["remaining_amount"] | 0.0f;
+    r.initialAmount      = o["initial_amount"] | 0.0f;
+    r.remainingPercent   = o["remaining_percent"] | 0;
+    r.status             = o["status"] | "sealed";
+    r.statusLabel        = o["status_label"] | "OVP";
+    r.storageLocation    = o["storage_location"] | "";
+    r.hasNfc             = o["has_nfc"] | false;
+    r.assignedDeviceName = o["assigned_device_name"] | "";
+    r.assignedHeadCode   = o["assigned_head_code"] | "";
+    v.units.push_back(r);
+  }
+
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+    netState.materialUnits = v;
+    netState.materialUnitsError = "";
+    netState.materialUnitsReady = true;
+    netState.dirty = true;
+    xSemaphoreGive(netState.mtx);
+  }
+}
+
+static void workerFetchUnitDetail(const TerminalConfig &c, int unitId) {
+  auto fail = [&](const String &errMsg) {
+    if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+      netState.unitDetail = TerminalUnitDetail();
+      netState.unitDetailError = errMsg;
+      netState.unitDetailReady = true;
+      netState.dirty = true;
+      xSemaphoreGive(netState.mtx);
+    }
+  };
+
+  if (c.fbToken.length() == 0) { fail("Nicht gekoppelt."); return; }
+  if (!workerConnectWifi(c, false, false)) { fail("Kein WLAN."); return; }
+
+  int code = -1;
+  String body;
+  if (!workerHttpRequest(c, false, buildForgeBaseUrl(c) + "/api/terminal/units/" + String(unitId), c.fbToken, "", code, body, 10000)) {
+    fail("Ungültige URL."); return;
+  }
+
+  if (code != 200) {
+    fail(code < 0 ? workerDescribeHttpError(code) : ("Fehler HTTP " + String(code)));
+    return;
+  }
+
+  JsonDocument doc;
+  if (deserializeJson(doc, body) != DeserializationError::Ok) {
+    fail("JSON-Fehler bei Spulendetails."); return;
+  }
+
+  TerminalUnitDetail u = parseUnitDetailFromJson(doc.as<JsonObject>());
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+    netState.unitDetail = u;
+    netState.unitDetailError = "";
+    netState.unitDetailReady = true;
+    netState.dirty = true;
+    xSemaphoreGive(netState.mtx);
+  }
+}
+
+static void workerNfcLookup(const TerminalConfig &c, const String &uid) {
+  auto fail = [&](const String &errMsg) {
+    if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+      netState.nfcLookupFound = false;
+      netState.nfcLookupUid = uid;
+      netState.nfcLookupError = errMsg;
+      netState.nfcFreeUnits.clear();
+      netState.nfcLookupReady = true;
+      netState.dirty = true;
+      xSemaphoreGive(netState.mtx);
+    }
+  };
+
+  if (c.fbToken.length() == 0) { fail("Terminal nicht gekoppelt."); return; }
+  if (!workerConnectWifi(c, false, false)) { fail("Kein WLAN."); return; }
+
+  String encodedUid = uid;
+  encodedUid.replace(":", "%3A");
+  int code = -1;
+  String body;
+  if (!workerHttpRequest(c, false, buildForgeBaseUrl(c) + "/api/terminal/nfc/lookup?uid=" + encodedUid, c.fbToken, "", code, body, 8000)) {
+    fail("Ungültige URL."); return;
+  }
+
+  if (code != 200) {
+    fail(code < 0 ? workerDescribeHttpError(code) : ("NFC-Abfrage HTTP " + String(code)));
+    return;
+  }
+
+  JsonDocument doc;
+  if (deserializeJson(doc, body) != DeserializationError::Ok) {
+    fail("JSON-Fehler bei NFC-Abfrage."); return;
+  }
+
+  bool found = doc["found"] | false;
+  if (found && !doc["unit"].isNull()) {
+    TerminalUnitDetail u = parseUnitDetailFromJson(doc["unit"].as<JsonObject>());
+    if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+      netState.nfcLookupFound = true;
+      netState.nfcLookupUid = uid;
+      netState.nfcLookupError = "";
+      netState.unitDetail = u;
+      netState.unitDetailError = "";
+      netState.nfcLookupReady = true;
+      netState.dirty = true;
+      xSemaphoreGive(netState.mtx);
+    }
+    return;
+  }
+
+  std::vector<TerminalFreeUnitRow> freeList;
+  JsonArray arr = doc["unassigned_units"].as<JsonArray>();
+  for (JsonObject o : arr) {
+    TerminalFreeUnitRow r;
+    r.unitId          = o["unit_id"] | 0;
+    r.unitNumber      = o["unit_number"] | "#1";
+    r.materialName    = o["material_name"] | "";
+    r.brand           = o["brand"] | "";
+    r.categoryName    = o["category_name"] | "";
+    r.colorHex        = o["color_hex"] | "";
+    r.remainingAmount = o["remaining_amount"] | 0.0f;
+    r.unitLabel       = o["unit_label"] | "g";
+    freeList.push_back(r);
+  }
+
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+    netState.nfcLookupFound = false;
+    netState.nfcLookupUid = doc["uid"] | uid.c_str();
+    netState.nfcLookupError = "";
+    netState.nfcLookupCanWrite = doc["can_write"] | false;
+    netState.nfcFreeUnits = freeList;
+    netState.nfcLookupReady = true;
+    netState.dirty = true;
+    xSemaphoreGive(netState.mtx);
+  }
+}
+
+static void workerUnitAction(const TerminalConfig &c, int unitId, const String &actionJson) {
+  auto fail = [&](const String &errMsg) {
+    if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+      netState.unitActionOk = false;
+      netState.unitActionDeleted = false;
+      netState.unitActionMessage = errMsg;
+      netState.unitActionReady = true;
+      netState.dirty = true;
+      xSemaphoreGive(netState.mtx);
+    }
+  };
+
+  if (c.fbToken.length() == 0) { fail("Nicht gekoppelt."); return; }
+  if (!workerConnectWifi(c, false, false)) { fail("Kein WLAN."); return; }
+
+  int code = -1;
+  String body;
+  if (!workerHttpRequest(c, true, buildForgeBaseUrl(c) + "/api/terminal/units/" + String(unitId) + "/action", c.fbToken, actionJson, code, body, 10000)) {
+    fail("Ungültige URL."); return;
+  }
+
+  if (code != 200) {
+    JsonDocument errDoc;
+    String detail;
+    if (body.length() > 0 && deserializeJson(errDoc, body) == DeserializationError::Ok) {
+      detail = errDoc["detail"] | "";
+    }
+    if (detail.length() > 0) fail(detail);
+    else if (code < 0) fail(workerDescribeHttpError(code));
+    else fail("Aktion fehlgeschlagen (HTTP " + String(code) + ")");
+    return;
+  }
+
+  JsonDocument doc;
+  if (deserializeJson(doc, body) != DeserializationError::Ok) {
+    fail("Antwort ungültig."); return;
+  }
+
+  bool deleted = doc["unit_deleted"] | false;
+  String msg = doc["message"] | "Gespeichert";
+
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+    netState.unitActionOk = true;
+    netState.unitActionDeleted = deleted;
+    netState.unitActionMessage = msg;
+    if (!deleted && !doc["unit"].isNull()) {
+      netState.unitDetail = parseUnitDetailFromJson(doc["unit"].as<JsonObject>());
+      netState.unitDetailError = "";
+    }
+    netState.unitActionReady = true;
+    netState.dirty = true;
+    xSemaphoreGive(netState.mtx);
+  }
+}
+
+static void workerSetOtaStatus(const String &msg, StatusTone tone, int pct = -1, bool busy = false) {
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+    netState.otaStatusText = msg;
+    netState.otaTone = tone;
+    if (pct >= 0) netState.otaProgressPct = pct;
+    netState.otaBusy = busy;
+    netState.otaDirty = true;
+    netState.dirty = true;
+    xSemaphoreGive(netState.mtx);
+  }
+}
+
+static void workerOtaCheck(const TerminalConfig &c, bool silent = false) {
+  if (c.fbToken.length() == 0) {
+    if (!silent) workerSetOtaStatus("Bitte Terminal zuerst mit ForgeBase koppeln.", TONE_AMBER, 0, false);
+    return;
+  }
+  if (!workerConnectWifi(c, false, false)) {
+    if (!silent) workerSetOtaStatus("Kein WLAN verfügbar.", TONE_RED, 0, false);
+    return;
+  }
+  if (!silent) workerSetOtaStatus("Suche nach neuem GitHub-Release über ForgeBase...", TONE_MUTED, 0, true);
+
+  int code = -1;
+  String body;
+  if (!workerHttpRequest(c, false, buildForgeBaseUrl(c) + "/api/terminal/ota/check", c.fbToken, "", code, body, 12000)) {
+    if (!silent) workerSetOtaStatus("Ungültige ForgeBase-Adresse.", TONE_RED, 0, false);
+    return;
+  }
+  if (code != 200) {
+    if (!silent) {
+      workerSetOtaStatus(
+        code < 0 ? workerDescribeHttpError(code) : ("Update-Prüfung fehlgeschlagen (HTTP " + String(code) + ")"),
+        TONE_RED, 0, false
+      );
+    }
+    return;
+  }
+
+  JsonDocument doc;
+  if (deserializeJson(doc, body) != DeserializationError::Ok) {
+    if (!silent) workerSetOtaStatus("Ungültige Update-Antwort vom Server.", TONE_RED, 0, false);
+    return;
+  }
+
+  String latest = doc["latest_version"] | "";
+  bool avail = doc["update_available"] | false;
+  bool hasAsset = doc["has_ota_asset"] | false;
+  uint32_t sz = doc["size_bytes"] | 0;
+  String notes = doc["release_notes"] | "";
+  String errDetail = doc["error"] | "";
+
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+    netState.otaLatestVersion = latest;
+    netState.otaUpdateAvailable = (avail && hasAsset);
+    netState.otaSizeBytes = sz;
+    netState.otaReleaseNotes = notes;
+    netState.otaBusy = false;
+    netState.otaProgressPct = 0;
+    if (errDetail.length() > 0 && latest.length() == 0) {
+      netState.otaStatusText = errDetail;
+      netState.otaTone = TONE_AMBER;
+    } else if (avail && hasAsset) {
+      netState.otaStatusText = "Neues Update v" + latest + " verfügbar (" + String((sz + 512) / 1024) + " KB).";
+      netState.otaTone = TONE_GREEN;
+    } else if (avail && !hasAsset) {
+      netState.otaStatusText = "Release v" + latest + " gefunden, aber noch ohne OTA-Binary.";
+      netState.otaTone = TONE_AMBER;
+    } else if (latest.length() > 0) {
+      netState.otaStatusText = "Firmware ist aktuell (v" TERMINAL_FW_VERSION ").";
+      netState.otaTone = TONE_GREEN;
+    } else {
+      netState.otaStatusText = "Noch kein GitHub-Release veröffentlicht.";
+      netState.otaTone = TONE_MUTED;
+    }
+    netState.otaDirty = true;
+    netState.dirty = true;
+    xSemaphoreGive(netState.mtx);
+  }
+}
+
+static void workerOtaInstall(const TerminalConfig &c) {
+  if (c.fbToken.length() == 0) {
+    workerSetOtaStatus("Terminal ist nicht gekoppelt.", TONE_RED, 0, false);
+    return;
+  }
+  if (!workerConnectWifi(c, false, false)) {
+    workerSetOtaStatus("Kein WLAN für Update verfügbar.", TONE_RED, 0, false);
+    return;
+  }
+
+  workerSetOtaStatus("Starte Firmware-Download von ForgeBase...", TONE_MUTED, 1, true);
+  WiFi.setSleep(false);
+  esp_wifi_set_ps(WIFI_PS_NONE);
+
+  WiFiClient client;
+  client.setNoDelay(true);
+  HTTPClient http;
+  http.useHTTP10(true);
+  http.setReuse(false);
+  http.setConnectTimeout(8000);
+  http.setTimeout(30000);
+
+  String url = buildForgeBaseUrl(c) + "/api/terminal/ota/download";
+  if (!http.begin(client, url)) {
+    workerSetOtaStatus("Ungültige Download-URL.", TONE_RED, 0, false);
+    return;
+  }
+  http.addHeader("X-Terminal-Token", c.fbToken);
+  http.addHeader("X-Terminal-Firmware", TERMINAL_FW_VERSION);
+
+  int code = http.GET();
+  if (code != 200) {
+    http.end();
+    client.stop();
+    workerSetOtaStatus(
+      code < 0 ? workerDescribeHttpError(code) : ("Download fehlgeschlagen (HTTP " + String(code) + ")"),
+      TONE_RED, 0, false
+    );
+    return;
+  }
+
+  int totalLen = http.getSize();
+  if (totalLen <= 65536) {
+    http.end();
+    client.stop();
+    workerSetOtaStatus("Ungültige Firmware-Größe (" + String(totalLen) + " Bytes).", TONE_RED, 0, false);
+    return;
+  }
+
+  if (!Update.begin((size_t)totalLen, U_FLASH)) {
+    String err = String(Update.errorString());
+    http.end();
+    client.stop();
+    workerSetOtaStatus("OTA-Start fehlgeschlagen: " + err + " (OTA-Partition geflasht?)", TONE_RED, 0, false);
+    return;
+  }
+
+  WiFiClient *stream = http.getStreamPtr();
+  uint8_t *chunkBuf = (uint8_t *)malloc(4096);
+  if (!chunkBuf) {
+    Update.abort();
+    http.end();
+    client.stop();
+    workerSetOtaStatus("Zu wenig Speicher für Download-Puffer.", TONE_RED, 0, false);
+    return;
+  }
+
+  size_t written = 0;
+  int lastReportedPct = -1;
+  uint32_t lastReadMs = millis();
+
+  while (written < (size_t)totalLen) {
+    size_t avail = stream->available();
+    if (avail > 0) {
+      size_t toRead = avail > 4096 ? 4096 : avail;
+      size_t remain = (size_t)totalLen - written;
+      if (toRead > remain) toRead = remain;
+      int n = stream->readBytes(chunkBuf, toRead);
+      if (n > 0) {
+        lastReadMs = millis();
+        size_t w = Update.write(chunkBuf, (size_t)n);
+        if (w != (size_t)n) {
+          String err = String(Update.errorString());
+          free(chunkBuf);
+          Update.abort();
+          http.end();
+          client.stop();
+          workerSetOtaStatus("Flash-Schreibfehler: " + err, TONE_RED, 0, false);
+          return;
+        }
+        written += w;
+        int pct = (int)((written * 100ULL) / (size_t)totalLen);
+        if (pct >= lastReportedPct + 2 || pct == 100) {
+          lastReportedPct = pct;
+          workerSetOtaStatus(
+            "Installiere Update... " + String(pct) + " % (" + String(written / 1024) + " / " + String(totalLen / 1024) + " KB)",
+            TONE_MUTED, pct, true
+          );
+        }
+      }
+    } else {
+      if (!client.connected() && !stream->available()) {
+        break;
+      }
+      if ((millis() - lastReadMs) > 20000UL) {
+        break;
+      }
+      vTaskDelay(pdMS_TO_TICKS(5));
+    }
+  }
+
+  free(chunkBuf);
+  http.end();
+  client.stop();
+
+  if (written != (size_t)totalLen) {
+    Update.abort();
+    workerSetOtaStatus("Download abgebrochen (" + String(written / 1024) + " / " + String(totalLen / 1024) + " KB).", TONE_RED, 0, false);
+    return;
+  }
+
+  if (!Update.end(true) || !Update.isFinished()) {
+    String err = String(Update.errorString());
+    workerSetOtaStatus("OTA-Abschluss fehlgeschlagen: " + err, TONE_RED, 0, false);
+    return;
+  }
+
+  workerSetOtaStatus("Update erfolgreich installiert! Starte neu...", TONE_GREEN, 100, true);
+  vTaskDelay(pdMS_TO_TICKS(1400));
+  ESP.restart();
+}
+
+static void netWorkerTask(void *pvParameters) {
+  for (;;) {
+    NetJobType job = NET_JOB_NONE;
+    TerminalConfig c;
+    String pCode;
+    int devId = 0;
+
+    if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+      if (netState.pendingJob != NET_JOB_NONE) {
+        job = netState.pendingJob;
+        netState.pendingJob = NET_JOB_NONE;
+        c = netState.jobCfg;
+        pCode = netState.jobPairingCode;
+        devId = netState.jobDeviceId;
+      }
+      xSemaphoreGive(netState.mtx);
+    }
+
+    if (job == NET_JOB_NONE) {
+      vTaskDelay(pdMS_TO_TICKS(40));
+      continue;
+    }
+
+    switch (job) {
+      case NET_JOB_WIFI_CONNECT:
+        if (workerConnectWifi(c, true, true)) {
+          workerSetSettingsStatus("WLAN verbunden (" + WiFi.localIP().toString() + ")", TONE_GREEN);
+        } else {
+          workerSetSettingsStatus(workerDescribeWifiError(), TONE_RED);
+        }
+        break;
+      case NET_JOB_BACKEND_TEST:
+        workerTestBackend(c);
+        break;
+      case NET_JOB_PAIR_TERMINAL:
+        workerPairTerminal(c, pCode);
+        break;
+      case NET_JOB_WIFI_SCAN:
+        workerRunWifiScan(c);
+        break;
+      case NET_JOB_FETCH_DEVICES:
+        workerFetchDevices(c);
+        break;
+      case NET_JOB_FETCH_DEVICE_DETAIL:
+        workerFetchDeviceDetail(c, devId);
+        break;
+      case NET_JOB_FETCH_MATERIALS:
+        workerFetchMaterials(c, devId != 0);
+        break;
+      case NET_JOB_FETCH_MATERIAL_UNITS:
+        workerFetchMaterialUnits(c, devId);
+        break;
+      case NET_JOB_FETCH_UNIT_DETAIL:
+        workerFetchUnitDetail(c, devId);
+        break;
+      case NET_JOB_NFC_LOOKUP:
+        workerNfcLookup(c, pCode);
+        break;
+      case NET_JOB_UNIT_ACTION:
+        workerUnitAction(c, devId, pCode);
+        break;
+      case NET_JOB_OTA_CHECK:
+        workerOtaCheck(c, devId != 0);
+        break;
+      case NET_JOB_OTA_INSTALL:
+        workerOtaInstall(c);
+        break;
+      case NET_JOB_SILENT_RECONNECT:
+        if (workerConnectWifi(c, false, false) && c.fbToken.length() > 0) {
+          workerFetchDevices(c);
+          workerFetchMaterials(c, false);
+          workerOtaCheck(c, true);
+        } else if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+          netState.dirty = true;
+          xSemaphoreGive(netState.mtx);
+        }
+        break;
+      default:
+        break;
+    }
+
+    if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+      if (netState.hasQueuedJob) {
+        netState.hasQueuedJob = false;
+        netState.pendingJob = netState.queuedJob;
+        netState.jobCfg = netState.queuedCfg;
+        netState.jobPairingCode = netState.queuedPairingCode;
+        netState.jobDeviceId = netState.queuedDeviceId;
+        netState.updateSettingsLabel = netState.queuedUpdateSettingsLabel;
+        // busy bleibt true -> naechste Schleife startet sofort den nachgelagerten Job!
+      } else {
+        netState.busy = false;
+      }
+      netState.dirty = true;
+      xSemaphoreGive(netState.mtx);
+    }
+  }
+}
+
+bool enqueueNetJob(NetJobType job, bool updateSettingsUi, const String &pairCode, int deviceId) {
+  if (!netState.mtx) return false;
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(100)) != pdTRUE) return false;
+  if (netState.busy) {
+    // Auto-Refresh/Silent-Reconnect nicht vor einen echten Nutzer-Klick draengeln lassen
+    if (job == NET_JOB_SILENT_RECONNECT) {
+      xSemaphoreGive(netState.mtx);
+      return false;
+    }
+    netState.hasQueuedJob = true;
+    netState.queuedJob = job;
+    netState.queuedCfg = cfg;
+    netState.queuedPairingCode = pairCode;
+    netState.queuedDeviceId = deviceId;
+    netState.queuedUpdateSettingsLabel = updateSettingsUi;
+    xSemaphoreGive(netState.mtx);
+    return true;
+  }
+  netState.busy = true;
+  netState.pendingJob = job;
+  netState.jobCfg = cfg;
+  netState.jobPairingCode = pairCode;
+  netState.jobDeviceId = deviceId;
+  netState.updateSettingsLabel = updateSettingsUi;
+  xSemaphoreGive(netState.mtx);
+  return true;
+}
+
+// ============================================================
+// NFC WORKER TASK (PN532 an UART2 / Serial0, CORE 0)
+// ============================================================
+static void requestNfcReinit() {
+  if (!nfcState.mtx) return;
+  if (xSemaphoreTake(nfcState.mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+    nfcState.reinitRequested = true;
+    nfcState.readerReady = false;
+    nfcState.readerInfo = "Suche PN532 auf UART2 (GPIO 44/43 & 43/44)...";
+    nfcState.dirty = true;
+    xSemaphoreGive(nfcState.mtx);
+  }
+}
+
+static void nfcWorkerTask(void *pvParameters) {
+  auto tryInitReader = []() {
+    bool ok = pn532.beginAutoPins(44, 43);
+    if (xSemaphoreTake(nfcState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+      nfcState.readerReady = ok;
+      if (ok) {
+        nfcState.readerInfo = pn532.getFirmwareString() +
+                              "  |  UART2 (RX=GPIO" + String(pn532.getRxPin()) +
+                              ", TX=GPIO" + String(pn532.getTxPin()) +
+                              ")  |  Bereit";
+      } else {
+        nfcState.readerInfo = "Kein PN532 auf UART2  |  Diag: " + pn532.getLastDiag();
+      }
+      nfcState.dirty = true;
+      xSemaphoreGive(nfcState.mtx);
+    }
+  };
+
+  vTaskDelay(pdMS_TO_TICKS(250));
+  tryInitReader();
+
+  String activeUid = "";
+  uint8_t missCount = 0;
+
+  for (;;) {
+    bool doReinit = false;
+    if (xSemaphoreTake(nfcState.mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
+      if (nfcState.reinitRequested) {
+        nfcState.reinitRequested = false;
+        doReinit = true;
+      }
+      xSemaphoreGive(nfcState.mtx);
+    }
+
+    if (doReinit) {
+      activeUid = "";
+      missCount = 0;
+      tryInitReader();
+      vTaskDelay(pdMS_TO_TICKS(100));
+      continue;
+    }
+
+    if (!pn532.isReady() || screenIsSleeping) {
+      vTaskDelay(pdMS_TO_TICKS(250));
+      continue;
+    }
+
+    PN532TagInfo tag;
+    if (pn532.readPassiveTarget(tag, 160)) {
+      missCount = 0;
+      bool isNewEvent = (tag.uidHex != activeUid);
+      activeUid = tag.uidHex;
+      if (isNewEvent) {
+        if (xSemaphoreTake(nfcState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+          nfcState.hasTag = true;
+          nfcState.cardOnReader = true;
+          nfcState.scanCount++;
+          nfcState.lastScanMs = millis();
+          nfcState.lastTag = tag;
+          nfcState.dirty = true;
+          xSemaphoreGive(nfcState.mtx);
+        }
+      }
+      vTaskDelay(pdMS_TO_TICKS(180));
+    } else {
+      if (activeUid.length() > 0) {
+        missCount++;
+        if (missCount >= 2) {
+          activeUid = "";
+          missCount = 0;
+          if (xSemaphoreTake(nfcState.mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+            nfcState.cardOnReader = false;
+            nfcState.dirty = true;
+            xSemaphoreGive(nfcState.mtx);
+          }
+        }
+      }
+      vTaskDelay(pdMS_TO_TICKS(130));
+    }
+  }
+}
+
+// ============================================================
+// UI-BAUSTEINE
+// ============================================================
+static lv_obj_t *createStyledCard(lv_obj_t *parent, lv_coord_t w, lv_coord_t h, lv_coord_t radius = 16) {
+  lv_obj_t *card = lv_obj_create(parent);
+  lv_obj_set_size(card, w, h);
+  lv_obj_set_style_bg_color(card, COL_CARD, 0);
+  lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_color(card, COL_BORDER, 0);
+  lv_obj_set_style_border_width(card, 1, 0);
+  lv_obj_set_style_radius(card, radius, 0);
+  lv_obj_set_style_pad_all(card, 14, 0);
+  lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+  return card;
+}
+
+static lv_obj_t *createSubScreenHeader(lv_obj_t *parent, const char *title, lv_event_cb_t backCb, lv_obj_t **outTitleLbl = nullptr) {
+  lv_obj_t *header = lv_obj_create(parent);
+  lv_obj_set_size(header, SCREEN_W, 60);
+  lv_obj_align(header, LV_ALIGN_TOP_MID, 0, 0);
+  lv_obj_set_style_bg_color(header, COL_CARD_DARK, 0);
+  lv_obj_set_style_border_color(header, COL_BORDER, 0);
+  lv_obj_set_style_border_width(header, 1, 0);
+  lv_obj_set_style_border_side(header, LV_BORDER_SIDE_BOTTOM, 0);
+  lv_obj_set_style_radius(header, 0, 0);
+  lv_obj_set_style_pad_hor(header, 16, 0);
+  lv_obj_clear_flag(header, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *btnBack = lv_btn_create(header);
+  lv_obj_set_size(btnBack, 114, 40);
+  lv_obj_align(btnBack, LV_ALIGN_LEFT_MID, 0, 0);
+  lv_obj_set_style_bg_color(btnBack, COL_BORDER, 0);
+  lv_obj_set_style_radius(btnBack, 10, 0);
+  lv_obj_t *lblBack = lv_label_create(btnBack);
+  lv_label_set_text(lblBack, LV_SYMBOL_LEFT " Zurück");
+  lv_obj_set_style_text_color(lblBack, COL_TEXT, 0);
+  lv_obj_center(lblBack);
+  lv_obj_add_event_cb(btnBack, backCb, LV_EVENT_CLICKED, nullptr);
+
+  lv_obj_t *lblTitle = lv_label_create(header);
+  lv_label_set_text(lblTitle, title);
+  lv_obj_set_style_text_font(lblTitle, &fb_font_de_20, 0);
+  lv_obj_set_style_text_color(lblTitle, COL_TEXT, 0);
+  lv_obj_align(lblTitle, LV_ALIGN_LEFT_MID, 130, 0);
+  if (outTitleLbl) *outTitleLbl = lblTitle;
+
+  return header;
+}
+
+// ============================================================
+// VOLLBILD-EINGABE-EDITOR (QWERTZ, FELD IMMER 100 % SICHTBAR!)
+// ============================================================
+static void closeInputEditor(bool applyValue) {
+  if (applyValue && editorTargetTa && editorTa) {
+    lv_textarea_set_text(editorTargetTa, lv_textarea_get_text(editorTa));
+  }
+  editorTargetTa = nullptr;
+  if (editorOverlay) lv_obj_add_flag(editorOverlay, LV_OBJ_FLAG_HIDDEN);
+  if (editorKb) lv_keyboard_set_textarea(editorKb, nullptr);
+}
+
+static void openInputEditor(lv_obj_t *targetTa, const char *title, bool isSecret, bool numericOnly) {
+  if (!editorOverlay || !editorTa || !editorKb || !targetTa) return;
+  editorTargetTa = targetTa;
+  lv_label_set_text(editorTitleLbl, title);
+  lv_textarea_set_text(editorTa, lv_textarea_get_text(targetTa));
+  lv_textarea_set_password_mode(editorTa, false);
+  lv_textarea_set_cursor_pos(editorTa, LV_TEXTAREA_CURSOR_LAST);
+
+  if (editorBtnTogglePass && editorLblTogglePass) {
+    if (isSecret) {
+      lv_obj_clear_flag(editorBtnTogglePass, LV_OBJ_FLAG_HIDDEN);
+      lv_label_set_text(editorLblTogglePass, "Verbergen");
+    } else {
+      lv_obj_add_flag(editorBtnTogglePass, LV_OBJ_FLAG_HIDDEN);
+    }
+  }
+
+  lv_keyboard_set_textarea(editorKb, editorTa);
+  lv_keyboard_set_mode(editorKb, numericOnly ? LV_KEYBOARD_MODE_NUMBER : LV_KEYBOARD_MODE_TEXT_LOWER);
+  lv_obj_clear_flag(editorOverlay, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_move_foreground(editorOverlay);
+  lv_obj_add_state(editorTa, LV_STATE_FOCUSED);
+}
+
+static void buildInputEditorOverlay() {
+  editorOverlay = lv_obj_create(scrSettings);
+  lv_obj_set_size(editorOverlay, SCREEN_W, SCREEN_H);
+  lv_obj_set_pos(editorOverlay, 0, 0);
+  lv_obj_set_style_bg_color(editorOverlay, COL_BG, 0);
+  lv_obj_set_style_bg_opa(editorOverlay, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_width(editorOverlay, 0, 0);
+  lv_obj_set_style_radius(editorOverlay, 0, 0);
+  lv_obj_set_style_pad_all(editorOverlay, 0, 0);
+  lv_obj_clear_flag(editorOverlay, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(editorOverlay, LV_OBJ_FLAG_HIDDEN);
+
+  lv_obj_t *topPanel = lv_obj_create(editorOverlay);
+  lv_obj_set_size(topPanel, SCREEN_W, 240);
+  lv_obj_set_pos(topPanel, 0, 0);
+  lv_obj_set_style_bg_color(topPanel, COL_CARD, 0);
+  lv_obj_set_style_border_color(topPanel, COL_BORDER, 0);
+  lv_obj_set_style_border_width(topPanel, 1, 0);
+  lv_obj_set_style_border_side(topPanel, LV_BORDER_SIDE_BOTTOM, 0);
+  lv_obj_set_style_radius(topPanel, 0, 0);
+  lv_obj_set_style_pad_all(topPanel, 20, 0);
+  lv_obj_clear_flag(topPanel, LV_OBJ_FLAG_SCROLLABLE);
+
+  editorTitleLbl = lv_label_create(topPanel);
+  lv_label_set_text(editorTitleLbl, "Eingabe");
+  lv_obj_set_style_text_font(editorTitleLbl, &fb_font_de_20, 0);
+  lv_obj_set_style_text_color(editorTitleLbl, COL_TEXT, 0);
+  lv_obj_set_pos(editorTitleLbl, 0, 0);
+
+  editorTa = lv_textarea_create(topPanel);
+  lv_obj_set_size(editorTa, SCREEN_W - 40, 56);
+  lv_obj_set_pos(editorTa, 0, 38);
+  lv_textarea_set_one_line(editorTa, true);
+  lv_obj_set_style_text_font(editorTa, &fb_font_de_20, 0);
+  lv_obj_set_style_bg_color(editorTa, COL_CARD_DARK, 0);
+  lv_obj_set_style_border_color(editorTa, COL_BLUE, 0);
+  lv_obj_set_style_border_width(editorTa, 2, 0);
+  lv_obj_set_style_text_color(editorTa, COL_TEXT, 0);
+  lv_obj_set_style_radius(editorTa, 12, 0);
+  lv_obj_set_style_pad_ver(editorTa, 14, 0);
+  lv_obj_set_style_pad_hor(editorTa, 14, 0);
+
+  lv_obj_t *btnCancel = lv_btn_create(topPanel);
+  lv_obj_set_size(btnCancel, 150, 48);
+  lv_obj_set_pos(btnCancel, 0, 122);
+  lv_obj_set_style_bg_color(btnCancel, COL_BORDER, 0);
+  lv_obj_set_style_radius(btnCancel, 10, 0);
+  lv_obj_t *lCan = lv_label_create(btnCancel);
+  lv_label_set_text(lCan, LV_SYMBOL_CLOSE "  Abbrechen");
+  lv_obj_set_style_text_color(lCan, COL_TEXT, 0);
+  lv_obj_center(lCan);
+  lv_obj_add_event_cb(btnCancel, [](lv_event_t *) { closeInputEditor(false); }, LV_EVENT_CLICKED, nullptr);
+
+  lv_obj_t *btnClear = lv_btn_create(topPanel);
+  lv_obj_set_size(btnClear, 130, 48);
+  lv_obj_set_pos(btnClear, 166, 122);
+  lv_obj_set_style_bg_color(btnClear, COL_CARD_DARK, 0);
+  lv_obj_set_style_border_color(btnClear, COL_BORDER, 0);
+  lv_obj_set_style_border_width(btnClear, 1, 0);
+  lv_obj_set_style_radius(btnClear, 10, 0);
+  lv_obj_t *lClr = lv_label_create(btnClear);
+  lv_label_set_text(lClr, LV_SYMBOL_TRASH "  Leeren");
+  lv_obj_set_style_text_color(lClr, COL_TEXT, 0);
+  lv_obj_center(lClr);
+  lv_obj_add_event_cb(btnClear, [](lv_event_t *) {
+    if (editorTa) lv_textarea_set_text(editorTa, "");
+  }, LV_EVENT_CLICKED, nullptr);
+
+  editorBtnTogglePass = lv_btn_create(topPanel);
+  lv_obj_set_size(editorBtnTogglePass, 150, 48);
+  lv_obj_set_pos(editorBtnTogglePass, 312, 122);
+  lv_obj_set_style_bg_color(editorBtnTogglePass, COL_CARD_DARK, 0);
+  lv_obj_set_style_border_color(editorBtnTogglePass, COL_BORDER, 0);
+  lv_obj_set_style_border_width(editorBtnTogglePass, 1, 0);
+  lv_obj_set_style_radius(editorBtnTogglePass, 10, 0);
+  editorLblTogglePass = lv_label_create(editorBtnTogglePass);
+  lv_label_set_text(editorLblTogglePass, "Verbergen");
+  lv_obj_set_style_text_color(editorLblTogglePass, COL_TEXT, 0);
+  lv_obj_center(editorLblTogglePass);
+  lv_obj_add_event_cb(editorBtnTogglePass, [](lv_event_t *) {
+    if (!editorTa || !editorLblTogglePass) return;
+    bool curHidden = lv_textarea_get_password_mode(editorTa);
+    lv_textarea_set_password_mode(editorTa, !curHidden);
+    lv_label_set_text(editorLblTogglePass, curHidden ? "Verbergen" : "Anzeigen");
+  }, LV_EVENT_CLICKED, nullptr);
+
+  lv_obj_t *btnApply = lv_btn_create(topPanel);
+  lv_obj_set_size(btnApply, 200, 48);
+  lv_obj_align(btnApply, LV_ALIGN_TOP_RIGHT, 0, 122);
+  lv_obj_set_style_bg_color(btnApply, COL_GREEN, 0);
+  lv_obj_set_style_radius(btnApply, 10, 0);
+  lv_obj_t *lApp = lv_label_create(btnApply);
+  lv_label_set_text(lApp, LV_SYMBOL_OK "  Übernehmen");
+  lv_obj_set_style_text_font(lApp, &fb_font_de_16, 0);
+  lv_obj_center(lApp);
+  lv_obj_add_event_cb(btnApply, [](lv_event_t *) { closeInputEditor(true); }, LV_EVENT_CLICKED, nullptr);
+
+  editorKb = lv_keyboard_create(editorOverlay);
+  lv_keyboard_set_map(editorKb, LV_KEYBOARD_MODE_TEXT_LOWER, qwertz_kb_map_lc, qwertz_kb_ctrl_map);
+  lv_keyboard_set_map(editorKb, LV_KEYBOARD_MODE_TEXT_UPPER, qwertz_kb_map_uc, qwertz_kb_ctrl_map);
+  lv_keyboard_set_mode(editorKb, LV_KEYBOARD_MODE_TEXT_LOWER);
+  lv_obj_set_size(editorKb, SCREEN_W, 240);
+  lv_obj_align(editorKb, LV_ALIGN_BOTTOM_MID, 0, 0);
+  lv_obj_add_event_cb(editorKb, [](lv_event_t *e) {
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_READY) closeInputEditor(true);
+    else if (code == LV_EVENT_CANCEL) closeInputEditor(false);
+  }, LV_EVENT_ALL, nullptr);
+}
+
+// ============================================================
+// SCREEN 1: HOME-SCREEN (APP-KACHEL-LAUNCHER)
+// ============================================================
+static lv_obj_t *createAppTile(lv_obj_t *parent, lv_coord_t x, lv_coord_t y, lv_coord_t w, lv_coord_t h,
+                               const char *iconSym, lv_color_t accentCol,
+                               const char *title, const char *subtitle,
+                               lv_event_cb_t clickCb, lv_obj_t **outSubLbl = nullptr, bool dimmed = false) {
+  lv_obj_t *tile = lv_btn_create(parent);
+  lv_obj_set_size(tile, w, h);
+  lv_obj_set_pos(tile, x, y);
+  lv_obj_set_style_bg_color(tile, COL_CARD, 0);
+  lv_obj_set_style_bg_color(tile, COL_PRESSED, LV_STATE_PRESSED);
+  lv_obj_set_style_bg_opa(tile, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_color(tile, dimmed ? COL_BORDER : accentCol, 0);
+  lv_obj_set_style_border_width(tile, dimmed ? 1 : 2, 0);
+  lv_obj_set_style_border_opa(tile, dimmed ? LV_OPA_60 : LV_OPA_70, 0);
+  lv_obj_set_style_radius(tile, 22, 0);
+  lv_obj_set_style_shadow_width(tile, 0, 0);
+  lv_obj_set_style_pad_all(tile, 18, 0);
+
+  // Runder farbiger Icon-Badge
+  lv_obj_t *circle = lv_obj_create(tile);
+  lv_obj_set_size(circle, 60, 60);
+  lv_obj_align(circle, LV_ALIGN_TOP_LEFT, 0, 0);
+  lv_obj_set_style_bg_color(circle, accentCol, 0);
+  lv_obj_set_style_bg_opa(circle, dimmed ? LV_OPA_30 : LV_OPA_COVER, 0);
+  lv_obj_set_style_border_width(circle, 0, 0);
+  lv_obj_set_style_radius(circle, LV_RADIUS_CIRCLE, 0);
+  lv_obj_clear_flag(circle, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_clear_flag(circle, LV_OBJ_FLAG_CLICKABLE);
+
+  lv_obj_t *lIcon = lv_label_create(circle);
+  lv_label_set_text(lIcon, iconSym);
+  lv_obj_set_style_text_font(lIcon, &fb_font_de_28, 0);
+  lv_obj_set_style_text_color(lIcon, COL_WHITE, 0);
+  lv_obj_center(lIcon);
+
+  lv_obj_t *lTitle = lv_label_create(tile);
+  lv_label_set_text(lTitle, title);
+  lv_obj_set_style_text_font(lTitle, &fb_font_de_24, 0);
+  lv_obj_set_style_text_color(lTitle, dimmed ? COL_MUTED : COL_TEXT, 0);
+  lv_obj_align(lTitle, LV_ALIGN_BOTTOM_LEFT, 0, -24);
+
+  lv_obj_t *lSub = lv_label_create(tile);
+  lv_label_set_text(lSub, subtitle);
+  lv_obj_set_style_text_font(lSub, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lSub, COL_MUTED, 0);
+  lv_obj_align(lSub, LV_ALIGN_BOTTOM_LEFT, 0, 0);
+  if (outSubLbl) *outSubLbl = lSub;
+
+  if (clickCb) {
+    lv_obj_add_event_cb(tile, clickCb, LV_EVENT_CLICKED, nullptr);
+  }
+  return tile;
+}
+
+void buildHomeScreen() {
+  scrHome = lv_obj_create(nullptr);
+  lv_obj_set_style_bg_color(scrHome, COL_BG, 0);
+  lv_obj_set_style_bg_opa(scrHome, LV_OPA_COVER, 0);
+  lv_obj_clear_flag(scrHome, LV_OBJ_FLAG_SCROLLABLE);
+
+  // Header
+  lv_obj_t *header = lv_obj_create(scrHome);
+  lv_obj_set_size(header, SCREEN_W, 66);
+  lv_obj_align(header, LV_ALIGN_TOP_MID, 0, 0);
+  lv_obj_set_style_bg_color(header, COL_CARD_DARK, 0);
+  lv_obj_set_style_border_color(header, COL_BORDER, 0);
+  lv_obj_set_style_border_width(header, 1, 0);
+  lv_obj_set_style_border_side(header, LV_BORDER_SIDE_BOTTOM, 0);
+  lv_obj_set_style_radius(header, 0, 0);
+  lv_obj_set_style_pad_hor(header, 20, 0);
+  lv_obj_clear_flag(header, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *lblTitle = lv_label_create(header);
+  lv_label_set_text(lblTitle, "ForgeBase");
+  lv_obj_set_style_text_font(lblTitle, &fb_font_de_24, 0);
+  lv_obj_set_style_text_color(lblTitle, COL_TEXT, 0);
+  lv_obj_align(lblTitle, LV_ALIGN_LEFT_MID, 0, 0);
+
+  // Status-Pills im Header (rechtsbuendig, sauber ohne Ueberlappung - Einstellungen sind unten als App-Kachel)
+  pillBackend = lv_obj_create(header);
+  lv_obj_set_size(pillBackend, LV_SIZE_CONTENT, 34);
+  lv_obj_align(pillBackend, LV_ALIGN_RIGHT_MID, 0, 0);
+  lv_obj_set_style_radius(pillBackend, 17, 0);
+  lv_obj_set_style_border_width(pillBackend, 1, 0);
+  lv_obj_set_style_pad_hor(pillBackend, 12, 0);
+  lv_obj_set_style_pad_ver(pillBackend, 6, 0);
+  lv_obj_clear_flag(pillBackend, LV_OBJ_FLAG_SCROLLABLE);
+  lblBackendBadge = lv_label_create(pillBackend);
+  lv_obj_set_style_text_font(lblBackendBadge, &fb_font_de_14, 0);
+  lv_obj_center(lblBackendBadge);
+
+  pillWifi = lv_obj_create(header);
+  lv_obj_set_size(pillWifi, LV_SIZE_CONTENT, 34);
+  lv_obj_align_to(pillWifi, pillBackend, LV_ALIGN_OUT_LEFT_MID, -10, 0);
+  lv_obj_set_style_radius(pillWifi, 17, 0);
+  lv_obj_set_style_border_width(pillWifi, 1, 0);
+  lv_obj_set_style_pad_hor(pillWifi, 12, 0);
+  lv_obj_set_style_pad_ver(pillWifi, 6, 0);
+  lv_obj_clear_flag(pillWifi, LV_OBJ_FLAG_SCROLLABLE);
+  lblWifiBadge = lv_label_create(pillWifi);
+  lv_obj_set_style_text_font(lblWifiBadge, &fb_font_de_14, 0);
+  lv_obj_center(lblWifiBadge);
+
+  pillNfc = lv_obj_create(header);
+  lv_obj_set_size(pillNfc, LV_SIZE_CONTENT, 34);
+  lv_obj_align_to(pillNfc, pillWifi, LV_ALIGN_OUT_LEFT_MID, -10, 0);
+  lv_obj_set_style_radius(pillNfc, 17, 0);
+  lv_obj_set_style_border_width(pillNfc, 1, 0);
+  lv_obj_set_style_pad_hor(pillNfc, 12, 0);
+  lv_obj_set_style_pad_ver(pillNfc, 6, 0);
+  lv_obj_clear_flag(pillNfc, LV_OBJ_FLAG_SCROLLABLE);
+  lblNfcBadge = lv_label_create(pillNfc);
+  lv_obj_set_style_text_font(lblNfcBadge, &fb_font_de_14, 0);
+  lv_obj_center(lblNfcBadge);
+
+  // App-Kachel-Raster (2x2 grosse runde Kacheln, sauber erweiterbar)
+  const lv_coord_t tileW = 362;
+  const lv_coord_t tileH = 166;
+  const lv_coord_t gapX  = 24;
+  const lv_coord_t gapY  = 20;
+  const lv_coord_t startX = 26;
+  const lv_coord_t startY = 86;
+
+  // Kachel 1: Geräteliste
+  createAppTile(
+    scrHome, startX, startY, tileW, tileH,
+    LV_SYMBOL_LIST, COL_BLUE,
+    "Geräte", "Geräteliste & Live-Status",
+    [](lv_event_t *) { openDevicesScreen(); },
+    &lblTileDevicesSub
+  );
+
+  // Kachel 2: NFC-Reader
+  createAppTile(
+    scrHome, startX + tileW + gapX, startY, tileW, tileH,
+    LV_SYMBOL_WIFI, COL_GREEN,
+    "NFC-Reader", "PN532 bereit",
+    [](lv_event_t *) { openNfcScreen(); },
+    &lblTileNfcSub
+  );
+
+  // Kachel 3: Material (Bestand, Spulen & Live-NFC)
+  createAppTile(
+    scrHome, startX, startY + tileH + gapY, tileW, tileH,
+    LV_SYMBOL_DRIVE, COL_PURPLE,
+    "Material", "Bestand & Spulen",
+    [](lv_event_t *) { openMaterialsScreen(); },
+    &lblTileMaterialSub
+  );
+
+  // Kachel 4: Einstellungen
+  createAppTile(
+    scrHome, startX + tileW + gapX, startY + tileH + gapY, tileW, tileH,
+    LV_SYMBOL_SETTINGS, COL_SLATE,
+    "Einstellungen", "WLAN, Kopplung & Energie",
+    [](lv_event_t *) { openSettingsScreen(0); }
+  );
+
+  // Dezente Fusszeile (Terminal-Name & Firmware)
+  lblHomeFooter = lv_label_create(scrHome);
+  lv_label_set_text(lblHomeFooter, "ForgeBase Terminal v" TERMINAL_FW_VERSION);
+  lv_obj_set_style_text_font(lblHomeFooter, &fb_font_de_12, 0);
+  lv_obj_set_style_text_color(lblHomeFooter, COL_MUTED, 0);
+  lv_obj_align(lblHomeFooter, LV_ALIGN_BOTTOM_MID, 0, -8);
+}
+
+// ============================================================
+// SCREEN 2: GERAETELISTE
+// ============================================================
+void buildDevicesScreen() {
+  scrDevices = lv_obj_create(nullptr);
+  lv_obj_set_style_bg_color(scrDevices, COL_BG, 0);
+  lv_obj_set_style_bg_opa(scrDevices, LV_OPA_COVER, 0);
+  lv_obj_clear_flag(scrDevices, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *header = createSubScreenHeader(
+    scrDevices,
+    "Geräteliste",
+    [](lv_event_t *) { openHomeScreen(); }
+  );
+
+  lv_obj_t *btnRefresh = lv_btn_create(header);
+  lv_obj_set_size(btnRefresh, 146, 38);
+  lv_obj_align(btnRefresh, LV_ALIGN_RIGHT_MID, 0, 0);
+  lv_obj_set_style_bg_color(btnRefresh, COL_BLUE, 0);
+  lv_obj_set_style_radius(btnRefresh, 10, 0);
+  lv_obj_t *lRef = lv_label_create(btnRefresh);
+  lv_label_set_text(lRef, LV_SYMBOL_REFRESH "  Aktualisieren");
+  lv_obj_set_style_text_font(lRef, &fb_font_de_14, 0);
+  lv_obj_center(lRef);
+  lv_obj_add_event_cb(btnRefresh, [](lv_event_t *) {
+    if (enqueueNetJob(NET_JOB_FETCH_DEVICES, false)) {
+      if (lblDevicesStatus) {
+        lv_label_set_text(lblDevicesStatus, "Lade Geräte...");
+        lv_obj_set_style_text_color(lblDevicesStatus, COL_MUTED, 0);
+      }
+      lastDevicesAutoRefreshMs = millis();
+    }
+  }, LV_EVENT_CLICKED, nullptr);
+
+  lblDevicesStatus = lv_label_create(header);
+  lv_label_set_text(lblDevicesStatus, "");
+  lv_obj_set_style_text_font(lblDevicesStatus, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lblDevicesStatus, COL_MUTED, 0);
+  lv_obj_align_to(lblDevicesStatus, btnRefresh, LV_ALIGN_OUT_LEFT_MID, -14, 0);
+
+  // Scrollbare Geräteliste
+  contDevicesList = lv_obj_create(scrDevices);
+  lv_obj_set_size(contDevicesList, SCREEN_W - 24, SCREEN_H - 74);
+  lv_obj_align(contDevicesList, LV_ALIGN_TOP_MID, 0, 68);
+  lv_obj_set_style_bg_opa(contDevicesList, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(contDevicesList, 0, 0);
+  lv_obj_set_style_pad_all(contDevicesList, 6, 0);
+  lv_obj_set_style_pad_row(contDevicesList, 12, 0);
+  lv_obj_set_flex_flow(contDevicesList, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_scroll_dir(contDevicesList, LV_DIR_VER);
+  lv_obj_clear_flag(contDevicesList, LV_OBJ_FLAG_SCROLL_ELASTIC);
+}
+
+void renderDevicesListUI() {
+  if (!contDevicesList) return;
+  lv_obj_clean(contDevicesList);
+
+  String err;
+  std::vector<TerminalDeviceSummary> list;
+  uint32_t updatedMs = 0;
+
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+    err = netState.devicesError;
+    list = netState.devices;
+    updatedMs = netState.devicesUpdatedMs;
+    xSemaphoreGive(netState.mtx);
+  }
+
+  if (lblDevicesStatus) {
+    String st;
+    if (err.length() > 0 && err != "NOT_PAIRED") {
+      st = "Fehler";
+      lv_obj_set_style_text_color(lblDevicesStatus, COL_RED, 0);
+    } else if (cfg.autoRefreshSec > 0) {
+      st = String(list.size()) + " Geräte  |  Auto: " + formatAutoRefreshLabel(cfg.autoRefreshSec);
+      lv_obj_set_style_text_color(lblDevicesStatus, COL_MUTED, 0);
+    } else {
+      st = String(list.size()) + " Geräte  |  Manuell";
+      lv_obj_set_style_text_color(lblDevicesStatus, COL_MUTED, 0);
+    }
+    lv_label_set_text(lblDevicesStatus, st.c_str());
+    lv_obj_align(lblDevicesStatus, LV_ALIGN_RIGHT_MID, -162, 0);
+  }
+
+  if (err == "NOT_PAIRED") {
+    lv_obj_t *box = createStyledCard(contDevicesList, 744, 170);
+    lv_obj_t *l1 = lv_label_create(box);
+    lv_label_set_text(l1, "Dieses Terminal ist noch nicht mit ForgeBase gekoppelt.");
+    lv_obj_set_style_text_font(l1, &fb_font_de_20, 0);
+    lv_obj_set_style_text_color(l1, COL_AMBER, 0);
+    lv_obj_set_pos(l1, 8, 12);
+
+    lv_obj_t *l2 = lv_label_create(box);
+    lv_label_set_text(l2, "Erstelle in ForgeBase unter Einstellungen -> Externe Geräte einen 6-stelligen Code.");
+    lv_obj_set_style_text_font(l2, &fb_font_de_14, 0);
+    lv_obj_set_style_text_color(l2, COL_MUTED, 0);
+    lv_obj_set_pos(l2, 8, 48);
+
+    lv_obj_t *btnGo = lv_btn_create(box);
+    lv_obj_set_size(btnGo, 240, 46);
+    lv_obj_set_pos(btnGo, 8, 86);
+    lv_obj_set_style_bg_color(btnGo, COL_BLUE, 0);
+    lv_obj_set_style_radius(btnGo, 10, 0);
+    lv_obj_t *lGo = lv_label_create(btnGo);
+    lv_label_set_text(lGo, LV_SYMBOL_SETTINGS "  Jetzt koppeln");
+    lv_obj_center(lGo);
+    lv_obj_add_event_cb(btnGo, [](lv_event_t *) { openSettingsScreen(1); }, LV_EVENT_CLICKED, nullptr);
+    return;
+  }
+
+  if (err.length() > 0) {
+    lv_obj_t *box = createStyledCard(contDevicesList, 744, 110);
+    lv_obj_t *l1 = lv_label_create(box);
+    lv_label_set_text(l1, err.c_str());
+    lv_obj_set_style_text_font(l1, &fb_font_de_16, 0);
+    lv_obj_set_style_text_color(l1, COL_RED, 0);
+    lv_obj_center(l1);
+    return;
+  }
+
+  if (list.empty()) {
+    lv_obj_t *box = createStyledCard(contDevicesList, 744, 110);
+    lv_obj_t *l1 = lv_label_create(box);
+    lv_label_set_text(l1, updatedMs == 0 ? "Lade Geräte aus ForgeBase..." : "Keine aktiven Geräte in ForgeBase vorhanden.");
+    lv_obj_set_style_text_font(l1, &fb_font_de_16, 0);
+    lv_obj_set_style_text_color(l1, COL_MUTED, 0);
+    lv_obj_center(l1);
+    return;
+  }
+
+  uiDevices = list;
+
+  for (size_t i = 0; i < uiDevices.size(); i++) {
+    const auto &d = uiDevices[i];
+    bool hasJobRow = (d.progressPercent >= 0 || d.jobName.length() > 0 || d.timeRemaining.length() > 0 || d.timeElapsed.length() > 0);
+    lv_coord_t cardH = hasJobRow ? 132 : 84;
+
+    lv_obj_t *card = lv_btn_create(contDevicesList);
+    lv_obj_set_size(card, 744, cardH);
+    lv_obj_set_style_bg_color(card, COL_CARD, 0);
+    lv_obj_set_style_bg_color(card, COL_PRESSED, LV_STATE_PRESSED);
+    lv_obj_set_style_border_color(card, COL_BORDER, 0);
+    lv_obj_set_style_border_width(card, 1, 0);
+    lv_obj_set_style_radius(card, 16, 0);
+    lv_obj_set_style_shadow_width(card, 0, 0);
+    lv_obj_set_style_pad_all(card, 14, 0);
+    lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_color_t stCol = liveStatusColor(d.liveStatus);
+
+    // Linker farbiger Status-Streifen
+    lv_obj_t *bar = lv_obj_create(card);
+    lv_obj_set_size(bar, 6, cardH - 28);
+    lv_obj_set_pos(bar, 0, 0);
+    lv_obj_set_style_bg_color(bar, stCol, 0);
+    lv_obj_set_style_border_width(bar, 0, 0);
+    lv_obj_set_style_radius(bar, 3, 0);
+    lv_obj_clear_flag(bar, LV_OBJ_FLAG_CLICKABLE);
+
+    // Gerätename
+    lv_obj_t *lName = lv_label_create(card);
+    lv_label_set_text(lName, d.name.c_str());
+    lv_obj_set_style_text_font(lName, &fb_font_de_20, 0);
+    lv_obj_set_style_text_color(lName, COL_TEXT, 0);
+    lv_obj_set_pos(lName, 18, 0);
+    lv_obj_clear_flag(lName, LV_OBJ_FLAG_CLICKABLE);
+
+    // Kategorie + Stammdaten-Status + Filament-Hinweis
+    String sub = d.category;
+    if (sub.length() > 0) sub += "  |  ";
+    sub += "Status: " + masterStatusLabel(d.status);
+    if (d.loadedHeadsCount > 0) {
+      sub += "  |  " + String(d.loadedHeadsCount) + "/" + String(d.toolheadsCount) + " Filament";
+    }
+    lv_obj_t *lSub = lv_label_create(card);
+    lv_label_set_text(lSub, sub.c_str());
+    lv_obj_set_style_text_font(lSub, &fb_font_de_14, 0);
+    lv_obj_set_style_text_color(lSub, COL_MUTED, 0);
+    lv_obj_set_pos(lSub, 18, 28);
+    lv_obj_clear_flag(lSub, LV_OBJ_FLAG_CLICKABLE);
+
+    // Live-Status-Pill rechts oben
+    lv_obj_t *pill = lv_obj_create(card);
+    lv_obj_set_size(pill, LV_SIZE_CONTENT, 30);
+    lv_obj_align(pill, LV_ALIGN_TOP_RIGHT, -26, 0);
+    lv_obj_set_style_bg_color(pill, stCol, 0);
+    lv_obj_set_style_bg_opa(pill, LV_OPA_20, 0);
+    lv_obj_set_style_border_color(pill, stCol, 0);
+    lv_obj_set_style_border_width(pill, 1, 0);
+    lv_obj_set_style_radius(pill, 15, 0);
+    lv_obj_set_style_pad_hor(pill, 12, 0);
+    lv_obj_set_style_pad_ver(pill, 4, 0);
+    lv_obj_clear_flag(pill, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(pill, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_t *lPill = lv_label_create(pill);
+    lv_label_set_text(lPill, d.liveStatusLabel.c_str());
+    lv_obj_set_style_text_font(lPill, &fb_font_de_14, 0);
+    lv_obj_set_style_text_color(lPill, stCol, 0);
+    lv_obj_center(lPill);
+    lv_obj_clear_flag(lPill, LV_OBJ_FLAG_CLICKABLE);
+
+    // Chevron rechts
+    lv_obj_t *lArrow = lv_label_create(card);
+    lv_label_set_text(lArrow, LV_SYMBOL_RIGHT);
+    lv_obj_set_style_text_color(lArrow, COL_MUTED, 0);
+    lv_obj_align(lArrow, LV_ALIGN_RIGHT_MID, -2, 0);
+    lv_obj_clear_flag(lArrow, LV_OBJ_FLAG_CLICKABLE);
+
+    // Live-Fortschritt & Zeiten (falls Job/Telemetrie aktiv)
+    if (hasJobRow) {
+      lv_obj_t *progBar = lv_bar_create(card);
+      lv_obj_set_size(progBar, 430, 12);
+      lv_obj_set_pos(progBar, 18, 62);
+      lv_bar_set_range(progBar, 0, 100);
+      lv_bar_set_value(progBar, d.progressPercent >= 0 ? d.progressPercent : 0, LV_ANIM_OFF);
+      lv_obj_set_style_bg_color(progBar, COL_CARD_DARK, LV_PART_MAIN);
+      lv_obj_set_style_bg_color(progBar, stCol, LV_PART_INDICATOR);
+      lv_obj_set_style_radius(progBar, 6, LV_PART_MAIN);
+      lv_obj_set_style_radius(progBar, 6, LV_PART_INDICATOR);
+      lv_obj_clear_flag(progBar, LV_OBJ_FLAG_CLICKABLE);
+
+      String pctTxt = (d.progressPercent >= 0) ? (String(d.progressPercent) + " %") : "-- %";
+      lv_obj_t *lPct = lv_label_create(card);
+      lv_label_set_text(lPct, pctTxt.c_str());
+      lv_obj_set_style_text_font(lPct, &fb_font_de_16, 0);
+      lv_obj_set_style_text_color(lPct, COL_TEXT, 0);
+      lv_obj_set_pos(lPct, 462, 58);
+      lv_obj_clear_flag(lPct, LV_OBJ_FLAG_CLICKABLE);
+
+      String timeLine;
+      if (d.timeElapsed.length() > 0)   timeLine += "Laufzeit: " + d.timeElapsed;
+      if (d.timeRemaining.length() > 0) {
+        if (timeLine.length() > 0) timeLine += "  |  ";
+        timeLine += "Rest: " + d.timeRemaining;
+      }
+      if (d.timeTotal.length() > 0 && d.timeRemaining.length() == 0) {
+        if (timeLine.length() > 0) timeLine += "  |  ";
+        timeLine += "Gesamt: " + d.timeTotal;
+      }
+      if (d.jobName.length() > 0) {
+        String shortJob = d.jobName.length() > 36 ? (d.jobName.substring(0, 33) + "...") : d.jobName;
+        if (timeLine.length() > 0) timeLine += "  |  ";
+        timeLine += shortJob;
+      }
+      lv_obj_t *lTime = lv_label_create(card);
+      lv_label_set_text(lTime, timeLine.c_str());
+      lv_obj_set_style_text_font(lTime, &fb_font_de_14, 0);
+      lv_obj_set_style_text_color(lTime, COL_MUTED, 0);
+      lv_obj_set_pos(lTime, 18, 82);
+      lv_obj_clear_flag(lTime, LV_OBJ_FLAG_CLICKABLE);
+    }
+
+    lv_obj_add_event_cb(card, [](lv_event_t *e) {
+      size_t idx = (size_t)(uintptr_t)lv_event_get_user_data(e);
+      if (idx < uiDevices.size()) {
+        openDeviceDetailScreen(uiDevices[idx].id, uiDevices[idx].name);
+      }
+    }, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
+  }
+}
+
+// ============================================================
+// SCREEN 3: GERAETEDETAIL (INKL. FILAMENTLADUNG)
+// ============================================================
+void buildDeviceDetailScreen() {
+  scrDeviceDetail = lv_obj_create(nullptr);
+  lv_obj_set_style_bg_color(scrDeviceDetail, COL_BG, 0);
+  lv_obj_set_style_bg_opa(scrDeviceDetail, LV_OPA_COVER, 0);
+  lv_obj_clear_flag(scrDeviceDetail, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *header = createSubScreenHeader(
+    scrDeviceDetail,
+    "Gerätedetails",
+    [](lv_event_t *) { openDevicesScreen(); },
+    &lblDetailTitle
+  );
+
+  lv_obj_t *btnRef = lv_btn_create(header);
+  lv_obj_set_size(btnRef, 146, 38);
+  lv_obj_align(btnRef, LV_ALIGN_RIGHT_MID, 0, 0);
+  lv_obj_set_style_bg_color(btnRef, COL_BLUE, 0);
+  lv_obj_set_style_radius(btnRef, 10, 0);
+  lv_obj_t *lRef = lv_label_create(btnRef);
+  lv_label_set_text(lRef, LV_SYMBOL_REFRESH "  Aktualisieren");
+  lv_obj_set_style_text_font(lRef, &fb_font_de_14, 0);
+  lv_obj_center(lRef);
+  lv_obj_add_event_cb(btnRef, [](lv_event_t *) {
+    if (selectedDeviceId > 0 && enqueueNetJob(NET_JOB_FETCH_DEVICE_DETAIL, false, "", selectedDeviceId)) {
+      if (lblDetailStatus) lv_label_set_text(lblDetailStatus, "Lade...");
+    }
+  }, LV_EVENT_CLICKED, nullptr);
+
+  lblDetailStatus = lv_label_create(header);
+  lv_label_set_text(lblDetailStatus, "");
+  lv_obj_set_style_text_font(lblDetailStatus, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lblDetailStatus, COL_MUTED, 0);
+  lv_obj_align_to(lblDetailStatus, btnRef, LV_ALIGN_OUT_LEFT_MID, -14, 0);
+
+  contDetailBody = lv_obj_create(scrDeviceDetail);
+  lv_obj_set_size(contDetailBody, SCREEN_W - 24, SCREEN_H - 74);
+  lv_obj_align(contDetailBody, LV_ALIGN_TOP_MID, 0, 68);
+  lv_obj_set_style_bg_opa(contDetailBody, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(contDetailBody, 0, 0);
+  lv_obj_set_style_pad_all(contDetailBody, 6, 0);
+  lv_obj_set_style_pad_row(contDetailBody, 12, 0);
+  lv_obj_set_flex_flow(contDetailBody, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_scroll_dir(contDetailBody, LV_DIR_VER);
+}
+
+void renderDeviceDetailUI() {
+  if (!contDetailBody) return;
+  lv_obj_clean(contDetailBody);
+
+  String err;
+  TerminalDeviceDetail det;
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+    err = netState.detailError;
+    det = netState.detail;
+    xSemaphoreGive(netState.mtx);
+  }
+
+  if (lblDetailStatus) lv_label_set_text(lblDetailStatus, "");
+
+  if (err.length() > 0) {
+    lv_obj_t *box = createStyledCard(contDetailBody, 744, 110);
+    lv_obj_t *l = lv_label_create(box);
+    lv_label_set_text(l, err.c_str());
+    lv_obj_set_style_text_color(l, COL_RED, 0);
+    lv_obj_center(l);
+    return;
+  }
+
+  if (!det.valid) {
+    lv_obj_t *box = createStyledCard(contDetailBody, 744, 110);
+    lv_obj_t *l = lv_label_create(box);
+    lv_label_set_text(l, "Lade Gerätedetails & Filamentladung...");
+    lv_obj_set_style_text_color(l, COL_MUTED, 0);
+    lv_obj_center(l);
+    return;
+  }
+
+  if (lblDetailTitle) {
+    lv_label_set_text(lblDetailTitle, det.name.c_str());
+  }
+
+  lv_color_t stCol = liveStatusColor(det.liveStatus);
+  bool hasJob = (det.progressPercent >= 0 || det.jobName.length() > 0 || det.timeElapsed.length() > 0 || det.timeRemaining.length() > 0);
+  bool hasTemps = (det.nozzleTemp > -100.0f || det.bedTemp > -100.0f);
+
+  // Karte 1: Status, Live-Job, Fortschritt & Zeiten
+  lv_coord_t infoH = 92;
+  if (hasJob) infoH += 82;
+  if (hasTemps) infoH += 26;
+
+  lv_obj_t *infoCard = createStyledCard(contDetailBody, 744, infoH);
+
+  String meta = det.category;
+  if (det.manufacturer.length() > 0 || det.model.length() > 0) {
+    if (meta.length() > 0) meta += "  |  ";
+    meta += det.manufacturer;
+    if (det.manufacturer.length() > 0 && det.model.length() > 0) meta += " ";
+    meta += det.model;
+  }
+  if (det.location.length() > 0) {
+    if (meta.length() > 0) meta += "  |  ";
+    meta += det.location;
+  }
+
+  lv_obj_t *lMeta = lv_label_create(infoCard);
+  lv_label_set_text(lMeta, meta.c_str());
+  lv_obj_set_style_text_font(lMeta, &fb_font_de_16, 0);
+  lv_obj_set_style_text_color(lMeta, COL_TEXT, 0);
+  lv_obj_set_pos(lMeta, 2, 2);
+
+  String stLine = "Stammdaten: " + masterStatusLabel(det.status) + "  |  Netzwerk: " + (det.isOnline ? "Online" : "Offline");
+  lv_obj_t *lStLine = lv_label_create(infoCard);
+  lv_label_set_text(lStLine, stLine.c_str());
+  lv_obj_set_style_text_font(lStLine, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lStLine, COL_MUTED, 0);
+  lv_obj_set_pos(lStLine, 2, 30);
+
+  // Live-Status-Pill
+  lv_obj_t *pill = lv_obj_create(infoCard);
+  lv_obj_set_size(pill, LV_SIZE_CONTENT, 32);
+  lv_obj_align(pill, LV_ALIGN_TOP_RIGHT, 0, 0);
+  lv_obj_set_style_bg_color(pill, stCol, 0);
+  lv_obj_set_style_bg_opa(pill, LV_OPA_20, 0);
+  lv_obj_set_style_border_color(pill, stCol, 0);
+  lv_obj_set_style_border_width(pill, 1, 0);
+  lv_obj_set_style_radius(pill, 16, 0);
+  lv_obj_set_style_pad_hor(pill, 14, 0);
+  lv_obj_set_style_pad_ver(pill, 5, 0);
+  lv_obj_clear_flag(pill, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_t *lPill = lv_label_create(pill);
+  lv_label_set_text(lPill, det.liveStatusLabel.c_str());
+  lv_obj_set_style_text_font(lPill, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lPill, stCol, 0);
+  lv_obj_center(lPill);
+
+  lv_coord_t curY = 62;
+  if (hasJob) {
+    if (det.jobName.length() > 0) {
+      lv_obj_t *lJob = lv_label_create(infoCard);
+      lv_label_set_text(lJob, ("Auftrag: " + det.jobName).c_str());
+      lv_obj_set_style_text_font(lJob, &fb_font_de_14, 0);
+      lv_obj_set_style_text_color(lJob, COL_TEXT, 0);
+      lv_obj_set_pos(lJob, 2, curY);
+      curY += 24;
+    }
+
+    lv_obj_t *pBar = lv_bar_create(infoCard);
+    lv_obj_set_size(pBar, 600, 16);
+    lv_obj_set_pos(pBar, 2, curY + 2);
+    lv_bar_set_range(pBar, 0, 100);
+    lv_bar_set_value(pBar, det.progressPercent >= 0 ? det.progressPercent : 0, LV_ANIM_OFF);
+    lv_obj_set_style_bg_color(pBar, COL_CARD_DARK, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(pBar, stCol, LV_PART_INDICATOR);
+    lv_obj_set_style_radius(pBar, 8, LV_PART_MAIN);
+    lv_obj_set_style_radius(pBar, 8, LV_PART_INDICATOR);
+
+    String pct = (det.progressPercent >= 0) ? (String(det.progressPercent) + " %") : "-- %";
+    lv_obj_t *lPct = lv_label_create(infoCard);
+    lv_label_set_text(lPct, pct.c_str());
+    lv_obj_set_style_text_font(lPct, &fb_font_de_20, 0);
+    lv_obj_set_style_text_color(lPct, COL_TEXT, 0);
+    lv_obj_set_pos(lPct, 620, curY - 2);
+    curY += 28;
+
+    String times;
+    if (det.timeElapsed.length() > 0)   times += "Laufzeit: " + det.timeElapsed;
+    if (det.timeRemaining.length() > 0) {
+      if (times.length() > 0) times += "   |   ";
+      times += "Restzeit: " + det.timeRemaining;
+    }
+    if (det.timeTotal.length() > 0) {
+      if (times.length() > 0) times += "   |   ";
+      times += "Gesamt: " + det.timeTotal;
+    }
+    if (times.length() > 0) {
+      lv_obj_t *lTimes = lv_label_create(infoCard);
+      lv_label_set_text(lTimes, times.c_str());
+      lv_obj_set_style_text_font(lTimes, &fb_font_de_14, 0);
+      lv_obj_set_style_text_color(lTimes, COL_MUTED, 0);
+      lv_obj_set_pos(lTimes, 2, curY);
+      curY += 24;
+    }
+  }
+
+  if (hasTemps) {
+    String tLine = "Temperaturen: ";
+    if (det.nozzleTemp > -100.0f) tLine += "Düse " + String(det.nozzleTemp, 1) + " °C";
+    if (det.nozzleTemp > -100.0f && det.bedTemp > -100.0f) tLine += "   |   ";
+    if (det.bedTemp > -100.0f)    tLine += "Bett " + String(det.bedTemp, 1) + " °C";
+    lv_obj_t *lTmp = lv_label_create(infoCard);
+    lv_label_set_text(lTmp, tLine.c_str());
+    lv_obj_set_style_text_font(lTmp, &fb_font_de_14, 0);
+    lv_obj_set_style_text_color(lTmp, COL_AMBER, 0);
+    lv_obj_set_pos(lTmp, 2, curY);
+  }
+
+  // Karte 2: Filamentladung (pro Werkzeugkopf)
+  lv_obj_t *filHeader = lv_label_create(contDetailBody);
+  String fhTxt = "Filamentladung (" + String(det.slots.size()) + (det.slots.size() == 1 ? " Kopf)" : " Köpfe)");
+  lv_label_set_text(filHeader, fhTxt.c_str());
+  lv_obj_set_style_text_font(filHeader, &fb_font_de_16, 0);
+  lv_obj_set_style_text_color(filHeader, COL_TEXT, 0);
+
+  if (det.slots.empty()) {
+    lv_obj_t *emptyBox = createStyledCard(contDetailBody, 744, 72);
+    lv_obj_t *lE = lv_label_create(emptyBox);
+    lv_label_set_text(lE, "Keine Material-Slots konfiguriert.");
+    lv_obj_set_style_text_color(lE, COL_MUTED, 0);
+    lv_obj_center(lE);
+    return;
+  }
+
+  for (const auto &sl : det.slots) {
+    lv_obj_t *slotCard = createStyledCard(contDetailBody, 744, sl.loaded ? 84 : 62, 14);
+
+    // Farbfeld
+    lv_obj_t *swatch = lv_obj_create(slotCard);
+    lv_obj_set_size(swatch, 38, 38);
+    lv_obj_align(swatch, LV_ALIGN_LEFT_MID, 0, 0);
+    lv_obj_set_style_bg_color(swatch, sl.loaded ? parseHexColor(sl.colorHex, COL_BLUE) : COL_CARD_DARK, 0);
+    lv_obj_set_style_border_color(swatch, COL_BORDER, 0);
+    lv_obj_set_style_border_width(swatch, 2, 0);
+    lv_obj_set_style_radius(swatch, 10, 0);
+    lv_obj_clear_flag(swatch, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *lCode = lv_label_create(swatch);
+    lv_label_set_text(lCode, sl.code.c_str());
+    lv_obj_set_style_text_font(lCode, &fb_font_de_12, 0);
+    lv_obj_set_style_text_color(lCode, sl.loaded ? COL_TEXT : COL_MUTED, 0);
+    lv_obj_center(lCode);
+
+    if (!sl.loaded) {
+      lv_obj_t *lEmpty = lv_label_create(slotCard);
+      lv_label_set_text(lEmpty, (sl.label + "  -  Kein Filament geladen").c_str());
+      lv_obj_set_style_text_font(lEmpty, &fb_font_de_16, 0);
+      lv_obj_set_style_text_color(lEmpty, COL_MUTED, 0);
+      lv_obj_align(lEmpty, LV_ALIGN_LEFT_MID, 54, 0);
+      continue;
+    }
+
+    String title = sl.label + ": " + sl.materialName;
+    lv_obj_t *lMat = lv_label_create(slotCard);
+    lv_label_set_text(lMat, title.c_str());
+    lv_obj_set_style_text_font(lMat, &fb_font_de_16, 0);
+    lv_obj_set_style_text_color(lMat, COL_TEXT, 0);
+    lv_obj_set_pos(lMat, 54, 2);
+
+    String sub;
+    if (sl.brand.length() > 0) sub += sl.brand;
+    if (sl.categoryName.length() > 0) {
+      if (sub.length() > 0) sub += "  |  ";
+      sub += sl.categoryName;
+    }
+    if (sl.colorName.length() > 0) {
+      if (sub.length() > 0) sub += "  |  ";
+      sub += sl.colorName;
+    }
+    if (sl.unitNumber.length() > 0) {
+      if (sub.length() > 0) sub += "  |  ";
+      sub += "Spule " + sl.unitNumber;
+    }
+    lv_obj_t *lSub = lv_label_create(slotCard);
+    lv_label_set_text(lSub, sub.c_str());
+    lv_obj_set_style_text_font(lSub, &fb_font_de_14, 0);
+    lv_obj_set_style_text_color(lSub, COL_MUTED, 0);
+    lv_obj_set_pos(lSub, 54, 30);
+
+    // Restmenge rechts
+    if (sl.remainingAmount >= 0.0f) {
+      String remTxt = String((int)roundf(sl.remainingAmount)) + " " + sl.unitLabel;
+      if (sl.remainingPercent >= 0) {
+        remTxt += " (" + String(sl.remainingPercent) + "%)";
+      }
+      lv_obj_t *lRem = lv_label_create(slotCard);
+      lv_label_set_text(lRem, remTxt.c_str());
+      lv_obj_set_style_text_font(lRem, &fb_font_de_16, 0);
+      lv_color_t remCol = COL_GREEN;
+      if (sl.remainingPercent >= 0 && sl.remainingPercent < 20) remCol = COL_RED;
+      else if (sl.remainingPercent >= 0 && sl.remainingPercent < 50) remCol = COL_AMBER;
+      lv_obj_set_style_text_color(lRem, remCol, 0);
+      lv_obj_align(lRem, LV_ALIGN_RIGHT_MID, -4, 0);
+    }
+  }
+}
+
+// ============================================================
+// SCREEN 4: MATERIAL-BESTANDSLISTE (ALLE / KNAPP)
+// ============================================================
+static void updateMaterialFilterButtons() {
+  if (!btnMatFilterAll || !btnMatFilterLow) return;
+  lv_obj_set_style_bg_color(btnMatFilterAll, materialsLowOnly ? COL_BORDER : COL_PURPLE, 0);
+  lv_obj_set_style_bg_color(btnMatFilterLow, materialsLowOnly ? COL_AMBER : COL_BORDER, 0);
+  lv_obj_t *lA = lv_obj_get_child(btnMatFilterAll, 0);
+  lv_obj_t *lL = lv_obj_get_child(btnMatFilterLow, 0);
+  if (lA) lv_obj_set_style_text_color(lA, materialsLowOnly ? COL_TEXT : COL_WHITE, 0);
+  if (lL) lv_obj_set_style_text_color(lL, materialsLowOnly ? COL_WHITE : COL_TEXT, 0);
+}
+
+void buildMaterialsScreen() {
+  scrMaterials = lv_obj_create(nullptr);
+  lv_obj_set_style_bg_color(scrMaterials, COL_BG, 0);
+  lv_obj_set_style_bg_opa(scrMaterials, LV_OPA_COVER, 0);
+  lv_obj_clear_flag(scrMaterials, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *header = createSubScreenHeader(
+    scrMaterials,
+    "Material",
+    [](lv_event_t *) { openHomeScreen(); }
+  );
+
+  // Schnellfilter: Alle | Knapp
+  btnMatFilterAll = lv_btn_create(header);
+  lv_obj_set_size(btnMatFilterAll, 84, 38);
+  lv_obj_align(btnMatFilterAll, LV_ALIGN_LEFT_MID, 250, 0);
+  lv_obj_set_style_radius(btnMatFilterAll, 10, 0);
+  lv_obj_t *lFA = lv_label_create(btnMatFilterAll);
+  lv_label_set_text(lFA, "Alle");
+  lv_obj_set_style_text_font(lFA, &fb_font_de_14, 0);
+  lv_obj_center(lFA);
+  lv_obj_add_event_cb(btnMatFilterAll, [](lv_event_t *) {
+    if (materialsLowOnly) {
+      materialsLowOnly = false;
+      updateMaterialFilterButtons();
+      enqueueNetJob(NET_JOB_FETCH_MATERIALS, false, "", 0);
+    }
+  }, LV_EVENT_CLICKED, nullptr);
+
+  btnMatFilterLow = lv_btn_create(header);
+  lv_obj_set_size(btnMatFilterLow, 98, 38);
+  lv_obj_align(btnMatFilterLow, LV_ALIGN_LEFT_MID, 344, 0);
+  lv_obj_set_style_radius(btnMatFilterLow, 10, 0);
+  lv_obj_t *lFL = lv_label_create(btnMatFilterLow);
+  lv_label_set_text(lFL, "Knapp");
+  lv_obj_set_style_text_font(lFL, &fb_font_de_14, 0);
+  lv_obj_center(lFL);
+  lv_obj_add_event_cb(btnMatFilterLow, [](lv_event_t *) {
+    if (!materialsLowOnly) {
+      materialsLowOnly = true;
+      updateMaterialFilterButtons();
+      enqueueNetJob(NET_JOB_FETCH_MATERIALS, false, "", 1);
+    }
+  }, LV_EVENT_CLICKED, nullptr);
+
+  updateMaterialFilterButtons();
+
+  lv_obj_t *btnRef = lv_btn_create(header);
+  lv_obj_set_size(btnRef, 146, 38);
+  lv_obj_align(btnRef, LV_ALIGN_RIGHT_MID, 0, 0);
+  lv_obj_set_style_bg_color(btnRef, COL_PURPLE, 0);
+  lv_obj_set_style_radius(btnRef, 10, 0);
+  lv_obj_t *lRef = lv_label_create(btnRef);
+  lv_label_set_text(lRef, LV_SYMBOL_REFRESH "  Aktualisieren");
+  lv_obj_set_style_text_font(lRef, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lRef, COL_WHITE, 0);
+  lv_obj_center(lRef);
+  lv_obj_add_event_cb(btnRef, [](lv_event_t *) {
+    if (enqueueNetJob(NET_JOB_FETCH_MATERIALS, false, "", materialsLowOnly ? 1 : 0)) {
+      if (lblMaterialsStatus) lv_label_set_text(lblMaterialsStatus, "Lade...");
+    }
+  }, LV_EVENT_CLICKED, nullptr);
+
+  lblMaterialsStatus = lv_label_create(header);
+  lv_label_set_text(lblMaterialsStatus, "NFC aktiv");
+  lv_obj_set_style_text_font(lblMaterialsStatus, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lblMaterialsStatus, COL_MUTED, 0);
+  lv_obj_align_to(lblMaterialsStatus, btnRef, LV_ALIGN_OUT_LEFT_MID, -14, 0);
+
+  contMaterialsList = lv_obj_create(scrMaterials);
+  lv_obj_set_size(contMaterialsList, SCREEN_W - 24, SCREEN_H - 74);
+  lv_obj_align(contMaterialsList, LV_ALIGN_TOP_MID, 0, 68);
+  lv_obj_set_style_bg_opa(contMaterialsList, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(contMaterialsList, 0, 0);
+  lv_obj_set_style_pad_all(contMaterialsList, 6, 0);
+  lv_obj_set_style_pad_row(contMaterialsList, 10, 0);
+  lv_obj_set_flex_flow(contMaterialsList, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_scroll_dir(contMaterialsList, LV_DIR_VER);
+  lv_obj_clear_flag(contMaterialsList, LV_OBJ_FLAG_SCROLL_ELASTIC);
+}
+
+void renderMaterialsListUI() {
+  if (!contMaterialsList) return;
+  lv_obj_clean(contMaterialsList);
+  updateMaterialFilterButtons();
+
+  String err;
+  std::vector<TerminalMaterialSummary> list;
+  uint32_t updatedMs = 0;
+  int lowCnt = 0;
+
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+    err = netState.materialsError;
+    list = netState.materials;
+    updatedMs = netState.materialsUpdatedMs;
+    lowCnt = netState.materialsLowCount;
+    xSemaphoreGive(netState.mtx);
+  }
+
+  if (lblMaterialsStatus) {
+    String s = err.length() > 0 ? "Fehler" : (String(list.size()) + " Artikel");
+    lv_label_set_text(lblMaterialsStatus, s.c_str());
+    lv_obj_set_style_text_color(lblMaterialsStatus, err.length() > 0 ? COL_RED : COL_MUTED, 0);
+    lv_obj_align(lblMaterialsStatus, LV_ALIGN_RIGHT_MID, -162, 0);
+  }
+  if (btnMatFilterLow) {
+    lv_obj_t *lL = lv_obj_get_child(btnMatFilterLow, 0);
+    if (lL) {
+      String txt = lowCnt > 0 ? ("Knapp (" + String(lowCnt) + ")") : "Knapp";
+      lv_label_set_text(lL, txt.c_str());
+    }
+  }
+
+  if (err == "NOT_PAIRED") {
+    lv_obj_t *box = createStyledCard(contMaterialsList, 744, 150);
+    lv_obj_t *l1 = lv_label_create(box);
+    lv_label_set_text(l1, "Terminal noch nicht gekoppelt - bitte unter Einstellungen -> ForgeBase koppeln.");
+    lv_obj_set_style_text_color(l1, COL_AMBER, 0);
+    lv_obj_center(l1);
+    return;
+  }
+
+  if (err.length() > 0) {
+    lv_obj_t *box = createStyledCard(contMaterialsList, 744, 100);
+    lv_obj_t *l1 = lv_label_create(box);
+    lv_label_set_text(l1, err.c_str());
+    lv_obj_set_style_text_color(l1, COL_RED, 0);
+    lv_obj_center(l1);
+    return;
+  }
+
+  if (list.empty()) {
+    lv_obj_t *box = createStyledCard(contMaterialsList, 744, 100);
+    lv_obj_t *l1 = lv_label_create(box);
+    lv_label_set_text(l1, updatedMs == 0 ? "Lade Materialien..." : (materialsLowOnly ? "Keine knappen Materialien." : "Noch keine Materialien im Bestand."));
+    lv_obj_set_style_text_color(l1, COL_MUTED, 0);
+    lv_obj_center(l1);
+    return;
+  }
+
+  uiMaterials = list;
+  for (size_t i = 0; i < uiMaterials.size(); i++) {
+    const auto &m = uiMaterials[i];
+
+    lv_obj_t *card = lv_btn_create(contMaterialsList);
+    lv_obj_set_size(card, 744, 78);
+    lv_obj_set_style_bg_color(card, COL_CARD, 0);
+    lv_obj_set_style_bg_color(card, COL_PRESSED, LV_STATE_PRESSED);
+    lv_obj_set_style_border_color(card, m.isBelowMin ? COL_RED : COL_BORDER, 0);
+    lv_obj_set_style_border_width(card, m.isBelowMin ? 2 : 1, 0);
+    lv_obj_set_style_radius(card, 14, 0);
+    lv_obj_set_style_shadow_width(card, 0, 0);
+    lv_obj_set_style_pad_all(card, 12, 0);
+    lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+    // Farbfeld
+    lv_obj_t *sw = lv_obj_create(card);
+    lv_obj_set_size(sw, 42, 42);
+    lv_obj_align(sw, LV_ALIGN_LEFT_MID, 2, 0);
+    lv_obj_set_style_bg_color(sw, parseHexColor(m.colorHex, COL_PURPLE), 0);
+    lv_obj_set_style_border_color(sw, COL_BORDER, 0);
+    lv_obj_set_style_border_width(sw, 2, 0);
+    lv_obj_set_style_radius(sw, 11, 0);
+    lv_obj_clear_flag(sw, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(sw, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *lName = lv_label_create(card);
+    String shortName = m.name.length() > 34 ? (m.name.substring(0, 31) + "...") : m.name;
+    lv_label_set_text(lName, shortName.c_str());
+    lv_obj_set_style_text_font(lName, &fb_font_de_16, 0);
+    lv_obj_set_style_text_color(lName, COL_TEXT, 0);
+    lv_obj_set_pos(lName, 58, 2);
+    lv_obj_clear_flag(lName, LV_OBJ_FLAG_CLICKABLE);
+
+    String sub;
+    if (m.brand.length() > 0) sub += m.brand;
+    if (m.categoryName.length() > 0) { if (sub.length() > 0) sub += "  |  "; sub += m.categoryName; }
+    if (m.unitsCount > 0) {
+      if (sub.length() > 0) sub += "  |  ";
+      sub += String(m.unitsCount) + (m.unitsCount == 1 ? " Spule" : " Spulen");
+    }
+    lv_obj_t *lSub = lv_label_create(card);
+    lv_label_set_text(lSub, sub.c_str());
+    lv_obj_set_style_text_font(lSub, &fb_font_de_14, 0);
+    lv_obj_set_style_text_color(lSub, COL_MUTED, 0);
+    lv_obj_set_pos(lSub, 58, 28);
+    lv_obj_clear_flag(lSub, LV_OBJ_FLAG_CLICKABLE);
+
+    // Bestand rechts farbcodiert
+    lv_color_t stCol = COL_GREEN;
+    if (m.isBelowMin || m.stockPercent < 20) stCol = COL_RED;
+    else if (m.stockPercent < 50) stCol = COL_AMBER;
+
+    String stockTxt = String((int)roundf(m.stock)) + " " + m.unitLabel + " (" + String(m.stockPercent) + "%)";
+    lv_obj_t *lStock = lv_label_create(card);
+    lv_label_set_text(lStock, stockTxt.c_str());
+    lv_obj_set_style_text_font(lStock, &fb_font_de_16, 0);
+    lv_obj_set_style_text_color(lStock, stCol, 0);
+    lv_obj_align(lStock, LV_ALIGN_RIGHT_MID, -26, 0);
+    lv_obj_clear_flag(lStock, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_obj_t *lArr = lv_label_create(card);
+    lv_label_set_text(lArr, LV_SYMBOL_RIGHT);
+    lv_obj_set_style_text_color(lArr, COL_MUTED, 0);
+    lv_obj_align(lArr, LV_ALIGN_RIGHT_MID, -2, 0);
+    lv_obj_clear_flag(lArr, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_obj_add_event_cb(card, [](lv_event_t *e) {
+      size_t idx = (size_t)(uintptr_t)lv_event_get_user_data(e);
+      if (idx < uiMaterials.size()) {
+        const auto &mat = uiMaterials[idx];
+        if (mat.unitsCount == 1 && mat.firstUnitId > 0) {
+          openUnitDetailScreen(mat.firstUnitId, mat.name, SCR_MATERIALS);
+        } else {
+          openMaterialUnitsScreen(mat.id, mat.name);
+        }
+      }
+    }, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
+  }
+}
+
+// ============================================================
+// SCREEN 4b: SPULEN-AUSWAHL EINES MATERIALS
+// ============================================================
+void buildMaterialUnitsScreen() {
+  scrMaterialUnits = lv_obj_create(nullptr);
+  lv_obj_set_style_bg_color(scrMaterialUnits, COL_BG, 0);
+  lv_obj_set_style_bg_opa(scrMaterialUnits, LV_OPA_COVER, 0);
+  lv_obj_clear_flag(scrMaterialUnits, LV_OBJ_FLAG_SCROLLABLE);
+
+  createSubScreenHeader(
+    scrMaterialUnits,
+    "Spulen",
+    [](lv_event_t *) { openMaterialsScreen(); },
+    &lblMatUnitsTitle
+  );
+
+  contMatUnitsList = lv_obj_create(scrMaterialUnits);
+  lv_obj_set_size(contMatUnitsList, SCREEN_W - 24, SCREEN_H - 74);
+  lv_obj_align(contMatUnitsList, LV_ALIGN_TOP_MID, 0, 68);
+  lv_obj_set_style_bg_opa(contMatUnitsList, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(contMatUnitsList, 0, 0);
+  lv_obj_set_style_pad_all(contMatUnitsList, 6, 0);
+  lv_obj_set_style_pad_row(contMatUnitsList, 10, 0);
+  lv_obj_set_flex_flow(contMatUnitsList, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_scroll_dir(contMatUnitsList, LV_DIR_VER);
+}
+
+void renderMaterialUnitsUI() {
+  if (!contMatUnitsList) return;
+  lv_obj_clean(contMatUnitsList);
+
+  String err;
+  TerminalMaterialUnitsView v;
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+    err = netState.materialUnitsError;
+    v = netState.materialUnits;
+    xSemaphoreGive(netState.mtx);
+  }
+
+  if (err.length() > 0) {
+    lv_obj_t *box = createStyledCard(contMatUnitsList, 744, 100);
+    lv_obj_t *l = lv_label_create(box);
+    lv_label_set_text(l, err.c_str());
+    lv_obj_set_style_text_color(l, COL_RED, 0);
+    lv_obj_center(l);
+    return;
+  }
+
+  if (!v.valid) {
+    lv_obj_t *box = createStyledCard(contMatUnitsList, 744, 100);
+    lv_obj_t *l = lv_label_create(box);
+    lv_label_set_text(l, "Lade Spulen...");
+    lv_obj_set_style_text_color(l, COL_MUTED, 0);
+    lv_obj_center(l);
+    return;
+  }
+
+  if (lblMatUnitsTitle) lv_label_set_text(lblMatUnitsTitle, v.name.c_str());
+  uiMatUnits = v.units;
+
+  if (uiMatUnits.empty()) {
+    lv_obj_t *box = createStyledCard(contMatUnitsList, 744, 100);
+    lv_obj_t *l = lv_label_create(box);
+    lv_label_set_text(l, "Keine Einzelspulen für dieses Material vorhanden.");
+    lv_obj_set_style_text_color(l, COL_MUTED, 0);
+    lv_obj_center(l);
+    return;
+  }
+
+  for (size_t i = 0; i < uiMatUnits.size(); i++) {
+    const auto &u = uiMatUnits[i];
+    lv_obj_t *card = lv_btn_create(contMatUnitsList);
+    lv_obj_set_size(card, 744, 82);
+    lv_obj_set_style_bg_color(card, COL_CARD, 0);
+    lv_obj_set_style_bg_color(card, COL_PRESSED, LV_STATE_PRESSED);
+    lv_obj_set_style_border_color(card, COL_BORDER, 0);
+    lv_obj_set_style_border_width(card, 1, 0);
+    lv_obj_set_style_radius(card, 14, 0);
+    lv_obj_set_style_shadow_width(card, 0, 0);
+    lv_obj_set_style_pad_all(card, 12, 0);
+    lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *sw = lv_obj_create(card);
+    lv_obj_set_size(sw, 44, 44);
+    lv_obj_align(sw, LV_ALIGN_LEFT_MID, 0, 0);
+    lv_obj_set_style_bg_color(sw, parseHexColor(v.colorHex, COL_PURPLE), 0);
+    lv_obj_set_style_border_color(sw, COL_BORDER, 0);
+    lv_obj_set_style_border_width(sw, 2, 0);
+    lv_obj_set_style_radius(sw, 11, 0);
+    lv_obj_clear_flag(sw, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(sw, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *lNum = lv_label_create(sw);
+    lv_label_set_text(lNum, u.unitNumber.c_str());
+    lv_obj_set_style_text_font(lNum, &fb_font_de_12, 0);
+    lv_obj_set_style_text_color(lNum, COL_WHITE, 0);
+    lv_obj_center(lNum);
+
+    String title = u.label + "  (" + u.statusLabel + ")";
+    lv_obj_t *lT = lv_label_create(card);
+    lv_label_set_text(lT, title.c_str());
+    lv_obj_set_style_text_font(lT, &fb_font_de_16, 0);
+    lv_obj_set_style_text_color(lT, COL_TEXT, 0);
+    lv_obj_set_pos(lT, 58, 2);
+    lv_obj_clear_flag(lT, LV_OBJ_FLAG_CLICKABLE);
+
+    String sub = u.hasNfc ? "NFC OK" : "Kein NFC";
+    if (u.assignedDeviceName.length() > 0) {
+      sub += "  |  In: " + u.assignedDeviceName;
+      if (u.assignedHeadCode.length() > 0) sub += " (" + u.assignedHeadCode + ")";
+    } else if (u.storageLocation.length() > 0) {
+      sub += "  |  " + u.storageLocation;
+    }
+    lv_obj_t *lS = lv_label_create(card);
+    lv_label_set_text(lS, sub.c_str());
+    lv_obj_set_style_text_font(lS, &fb_font_de_14, 0);
+    lv_obj_set_style_text_color(lS, u.hasNfc ? COL_GREEN : COL_MUTED, 0);
+    lv_obj_set_pos(lS, 58, 30);
+    lv_obj_clear_flag(lS, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_color_t remCol = (u.remainingPercent < 20) ? COL_RED : ((u.remainingPercent < 50) ? COL_AMBER : COL_GREEN);
+    String rem = String((int)roundf(u.remainingAmount)) + " / " + String((int)roundf(u.initialAmount)) + " " + v.unitLabel;
+    lv_obj_t *lR = lv_label_create(card);
+    lv_label_set_text(lR, rem.c_str());
+    lv_obj_set_style_text_font(lR, &fb_font_de_16, 0);
+    lv_obj_set_style_text_color(lR, remCol, 0);
+    lv_obj_align(lR, LV_ALIGN_RIGHT_MID, -26, 0);
+    lv_obj_clear_flag(lR, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_obj_t *lArr = lv_label_create(card);
+    lv_label_set_text(lArr, LV_SYMBOL_RIGHT);
+    lv_obj_set_style_text_color(lArr, COL_MUTED, 0);
+    lv_obj_align(lArr, LV_ALIGN_RIGHT_MID, -2, 0);
+    lv_obj_clear_flag(lArr, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_obj_add_event_cb(card, [](lv_event_t *e) {
+      size_t idx = (size_t)(uintptr_t)lv_event_get_user_data(e);
+      if (idx < uiMatUnits.size()) {
+        openUnitDetailScreen(uiMatUnits[idx].unitId, uiMatUnits[idx].label, SCR_MATERIAL_UNITS);
+      }
+    }, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
+  }
+}
+
+// ============================================================
+// SCREEN 4c: SPULEN-DETAILANSICHT & WERKSTATT-AKTIONEN
+// ============================================================
+static void closeUnitModal() {
+  if (unitModalOverlay) {
+    lv_obj_del(unitModalOverlay);
+    unitModalOverlay = nullptr;
+    unitWeightTa = nullptr;
+    unitWeightKb = nullptr;
+  }
+}
+
+static void sendUnitActionJson(int unitId, const String &jsonBody, const char *busyMsg) {
+  closeUnitModal();
+  if (lblUnitActionFeedback) {
+    lv_label_set_text(lblUnitActionFeedback, busyMsg);
+    lv_obj_set_style_text_color(lblUnitActionFeedback, COL_MUTED, 0);
+  }
+  enqueueNetJob(NET_JOB_UNIT_ACTION, false, jsonBody, unitId);
+}
+
+static void openWeightActionModal() {
+  closeUnitModal();
+  unitModalOverlay = lv_obj_create(scrUnitDetail);
+  lv_obj_set_size(unitModalOverlay, SCREEN_W, SCREEN_H);
+  lv_obj_set_pos(unitModalOverlay, 0, 0);
+  lv_obj_set_style_bg_color(unitModalOverlay, COL_BG, 0);
+  lv_obj_set_style_bg_opa(unitModalOverlay, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_width(unitModalOverlay, 0, 0);
+  lv_obj_set_style_radius(unitModalOverlay, 0, 0);
+  lv_obj_set_style_pad_all(unitModalOverlay, 0, 0);
+  lv_obj_clear_flag(unitModalOverlay, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *top = lv_obj_create(unitModalOverlay);
+  lv_obj_set_size(top, SCREEN_W, 250);
+  lv_obj_set_pos(top, 0, 0);
+  lv_obj_set_style_bg_color(top, COL_CARD, 0);
+  lv_obj_set_style_border_color(top, COL_BORDER, 0);
+  lv_obj_set_style_border_width(top, 1, 0);
+  lv_obj_set_style_border_side(top, LV_BORDER_SIDE_BOTTOM, 0);
+  lv_obj_set_style_radius(top, 0, 0);
+  lv_obj_set_style_pad_all(top, 18, 0);
+  lv_obj_clear_flag(top, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *lHead = lv_label_create(top);
+  String h = "Gewicht / Verbrauch (" + uiUnitDetail.unitLabel + ")";
+  lv_label_set_text(lHead, h.c_str());
+  lv_obj_set_style_text_font(lHead, &fb_font_de_20, 0);
+  lv_obj_set_style_text_color(lHead, COL_TEXT, 0);
+  lv_obj_set_pos(lHead, 0, 0);
+
+  // Schnell-Abzug-Buttons (-10, -25, -50, -100)
+  static const int quickVals[] = {10, 25, 50, 100};
+  for (int i = 0; i < 4; i++) {
+    lv_obj_t *bq = lv_btn_create(top);
+    lv_obj_set_size(bq, 118, 42);
+    lv_obj_set_pos(bq, i * 130, 38);
+    lv_obj_set_style_bg_color(bq, COL_BORDER, 0);
+    lv_obj_set_style_radius(bq, 10, 0);
+    lv_obj_t *lq = lv_label_create(bq);
+    String txt = "-" + String(quickVals[i]) + " " + uiUnitDetail.unitLabel;
+    lv_label_set_text(lq, txt.c_str());
+    lv_obj_set_style_text_color(lq, COL_TEXT, 0);
+    lv_obj_center(lq);
+    lv_obj_add_event_cb(bq, [](lv_event_t *e) {
+      int delta = (int)(intptr_t)lv_event_get_user_data(e);
+      String body = "{\"action\":\"consume\",\"delta_amount\":" + String(delta) + "}";
+      sendUnitActionJson(uiUnitDetail.unitId, body, "Verbuche Verbrauch...");
+    }, LV_EVENT_CLICKED, (void *)(intptr_t)quickVals[i]);
+  }
+
+  lv_obj_t *btnCan = lv_btn_create(top);
+  lv_obj_set_size(btnCan, 140, 42);
+  lv_obj_align(btnCan, LV_ALIGN_TOP_RIGHT, 0, 38);
+  lv_obj_set_style_bg_color(btnCan, COL_BORDER, 0);
+  lv_obj_set_style_radius(btnCan, 10, 0);
+  lv_obj_t *lCan = lv_label_create(btnCan);
+  lv_label_set_text(lCan, "Abbrechen");
+  lv_obj_set_style_text_color(lCan, COL_TEXT, 0);
+  lv_obj_center(lCan);
+  lv_obj_add_event_cb(btnCan, [](lv_event_t *) { closeUnitModal(); }, LV_EVENT_CLICKED, nullptr);
+
+  // Direktes Restgewicht-Feld (von der Waage)
+  lv_obj_t *lSet = lv_label_create(top);
+  lv_label_set_text(lSet, "Oder neues exaktes Restgewicht eintippen:");
+  lv_obj_set_style_text_font(lSet, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lSet, COL_MUTED, 0);
+  lv_obj_set_pos(lSet, 0, 96);
+
+  unitWeightTa = lv_textarea_create(top);
+  lv_obj_set_size(unitWeightTa, 520, 52);
+  lv_obj_set_pos(unitWeightTa, 0, 120);
+  lv_textarea_set_one_line(unitWeightTa, true);
+  lv_textarea_set_text(unitWeightTa, String((int)roundf(uiUnitDetail.remainingAmount)).c_str());
+  lv_obj_set_style_text_font(unitWeightTa, &fb_font_de_20, 0);
+  lv_obj_set_style_bg_color(unitWeightTa, COL_CARD_DARK, 0);
+  lv_obj_set_style_border_color(unitWeightTa, COL_BLUE, 0);
+  lv_obj_set_style_border_width(unitWeightTa, 2, 0);
+  lv_obj_set_style_text_color(unitWeightTa, COL_TEXT, 0);
+  lv_obj_set_style_radius(unitWeightTa, 10, 0);
+
+  lv_obj_t *btnSaveW = lv_btn_create(top);
+  lv_obj_set_size(btnSaveW, 210, 52);
+  lv_obj_align(btnSaveW, LV_ALIGN_TOP_RIGHT, 0, 120);
+  lv_obj_set_style_bg_color(btnSaveW, COL_GREEN, 0);
+  lv_obj_set_style_radius(btnSaveW, 10, 0);
+  lv_obj_t *lSW = lv_label_create(btnSaveW);
+  lv_label_set_text(lSW, LV_SYMBOL_OK "  Speichern");
+  lv_obj_set_style_text_color(lSW, COL_WHITE, 0);
+  lv_obj_center(lSW);
+  lv_obj_add_event_cb(btnSaveW, [](lv_event_t *) {
+    if (!unitWeightTa) return;
+    float val = String(lv_textarea_get_text(unitWeightTa)).toFloat();
+    if (val < 0) val = 0;
+    String body = "{\"action\":\"set_weight\",\"remaining_amount\":" + String(val, 1) + "}";
+    sendUnitActionJson(uiUnitDetail.unitId, body, "Speichere Restgewicht...");
+  }, LV_EVENT_CLICKED, nullptr);
+
+  unitWeightKb = lv_keyboard_create(unitModalOverlay);
+  lv_keyboard_set_mode(unitWeightKb, LV_KEYBOARD_MODE_NUMBER);
+  lv_keyboard_set_textarea(unitWeightKb, unitWeightTa);
+  lv_obj_set_size(unitWeightKb, SCREEN_W, 230);
+  lv_obj_align(unitWeightKb, LV_ALIGN_BOTTOM_MID, 0, 0);
+  lv_obj_add_event_cb(unitWeightKb, [](lv_event_t *e) {
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_READY && unitWeightTa) {
+      float val = String(lv_textarea_get_text(unitWeightTa)).toFloat();
+      if (val < 0) val = 0;
+      String body = "{\"action\":\"set_weight\",\"remaining_amount\":" + String(val, 1) + "}";
+      sendUnitActionJson(uiUnitDetail.unitId, body, "Speichere Restgewicht...");
+    } else if (code == LV_EVENT_CANCEL) {
+      closeUnitModal();
+    }
+  }, LV_EVENT_ALL, nullptr);
+}
+
+static void openStatusActionModal() {
+  closeUnitModal();
+  unitModalOverlay = lv_obj_create(scrUnitDetail);
+  lv_obj_set_size(unitModalOverlay, SCREEN_W, SCREEN_H);
+  lv_obj_set_pos(unitModalOverlay, 0, 0);
+  lv_obj_set_style_bg_color(unitModalOverlay, lv_color_hex(0x020617), 0);
+  lv_obj_set_style_bg_opa(unitModalOverlay, LV_OPA_80, 0);
+  lv_obj_set_style_border_width(unitModalOverlay, 0, 0);
+  lv_obj_set_style_radius(unitModalOverlay, 0, 0);
+  lv_obj_clear_flag(unitModalOverlay, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *box = createStyledCard(unitModalOverlay, 520, 260);
+  lv_obj_center(box);
+
+  lv_obj_t *lH = lv_label_create(box);
+  lv_label_set_text(lH, "Spulen-Status wählen");
+  lv_obj_set_style_text_font(lH, &fb_font_de_20, 0);
+  lv_obj_set_style_text_color(lH, COL_TEXT, 0);
+  lv_obj_set_pos(lH, 4, 4);
+
+  auto addStBtn = [&](const char *label, const char *stKey, lv_color_t col, lv_coord_t x) {
+    lv_obj_t *b = lv_btn_create(box);
+    lv_obj_set_size(b, 152, 68);
+    lv_obj_set_pos(b, x, 64);
+    lv_obj_set_style_bg_color(b, col, 0);
+    lv_obj_set_style_radius(b, 12, 0);
+    lv_obj_t *l = lv_label_create(b);
+    lv_label_set_text(l, label);
+    lv_obj_set_style_text_color(l, COL_WHITE, 0);
+    lv_obj_center(l);
+    lv_obj_add_event_cb(b, [](lv_event_t *e) {
+      const char *key = (const char *)lv_event_get_user_data(e);
+      String body = String("{\"action\":\"set_status\",\"status\":\"") + key + "\"}";
+      sendUnitActionJson(uiUnitDetail.unitId, body, "Ändere Status...");
+    }, LV_EVENT_CLICKED, (void *)stKey);
+  };
+
+  addStBtn("OVP", "sealed", COL_BLUE, 4);
+  addStBtn("Angebrochen", "opened", COL_GREEN, 168);
+  addStBtn("Trocknet", "drying", COL_AMBER, 332);
+
+  lv_obj_t *btnCan = lv_btn_create(box);
+  lv_obj_set_size(btnCan, 160, 44);
+  lv_obj_align(btnCan, LV_ALIGN_BOTTOM_RIGHT, 0, 0);
+  lv_obj_set_style_bg_color(btnCan, COL_BORDER, 0);
+  lv_obj_set_style_radius(btnCan, 10, 0);
+  lv_obj_t *lC = lv_label_create(btnCan);
+  lv_label_set_text(lC, "Abbrechen");
+  lv_obj_set_style_text_color(lC, COL_TEXT, 0);
+  lv_obj_center(lC);
+  lv_obj_add_event_cb(btnCan, [](lv_event_t *) { closeUnitModal(); }, LV_EVENT_CLICKED, nullptr);
+}
+
+static void openLoadDeviceModal() {
+  closeUnitModal();
+  std::vector<TerminalDeviceSummary> devs;
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+    devs = netState.devices;
+    xSemaphoreGive(netState.mtx);
+  }
+
+  unitModalOverlay = lv_obj_create(scrUnitDetail);
+  lv_obj_set_size(unitModalOverlay, SCREEN_W, SCREEN_H);
+  lv_obj_set_pos(unitModalOverlay, 0, 0);
+  lv_obj_set_style_bg_color(unitModalOverlay, lv_color_hex(0x020617), 0);
+  lv_obj_set_style_bg_opa(unitModalOverlay, LV_OPA_80, 0);
+  lv_obj_set_style_border_width(unitModalOverlay, 0, 0);
+  lv_obj_set_style_radius(unitModalOverlay, 0, 0);
+  lv_obj_clear_flag(unitModalOverlay, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *box = createStyledCard(unitModalOverlay, 640, 410);
+  lv_obj_center(box);
+
+  lv_obj_t *lH = lv_label_create(box);
+  lv_label_set_text(lH, "Spule in Gerät / Kopf laden");
+  lv_obj_set_style_text_font(lH, &fb_font_de_20, 0);
+  lv_obj_set_style_text_color(lH, COL_TEXT, 0);
+  lv_obj_align(lH, LV_ALIGN_TOP_LEFT, 4, 0);
+
+  lv_obj_t *btnClose = lv_btn_create(box);
+  lv_obj_set_size(btnClose, 120, 36);
+  lv_obj_align(btnClose, LV_ALIGN_TOP_RIGHT, 0, -2);
+  lv_obj_set_style_bg_color(btnClose, COL_BORDER, 0);
+  lv_obj_set_style_radius(btnClose, 8, 0);
+  lv_obj_t *lCl = lv_label_create(btnClose);
+  lv_label_set_text(lCl, "Schließen");
+  lv_obj_set_style_text_color(lCl, COL_TEXT, 0);
+  lv_obj_center(lCl);
+  lv_obj_add_event_cb(btnClose, [](lv_event_t *) { closeUnitModal(); }, LV_EVENT_CLICKED, nullptr);
+
+  lv_obj_t *cont = lv_obj_create(box);
+  lv_obj_set_size(cont, 608, 330);
+  lv_obj_align(cont, LV_ALIGN_TOP_MID, 0, 44);
+  lv_obj_set_style_bg_opa(cont, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(cont, 0, 0);
+  lv_obj_set_style_pad_all(cont, 4, 0);
+  lv_obj_set_style_pad_row(cont, 8, 0);
+  lv_obj_set_flex_flow(cont, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_scroll_dir(cont, LV_DIR_VER);
+
+  if (uiUnitDetail.assignedDeviceId > 0) {
+    lv_obj_t *bUn = lv_btn_create(cont);
+    lv_obj_set_size(bUn, 588, 46);
+    lv_obj_set_style_bg_color(bUn, COL_AMBER, 0);
+    lv_obj_set_style_radius(bUn, 10, 0);
+    lv_obj_t *lU = lv_label_create(bUn);
+    String uTxt = LV_SYMBOL_EJECT "  Aus " + uiUnitDetail.assignedDeviceName + " entladen";
+    lv_label_set_text(lU, uTxt.c_str());
+    lv_obj_set_style_text_color(lU, COL_WHITE, 0);
+    lv_obj_center(lU);
+    lv_obj_add_event_cb(bUn, [](lv_event_t *) {
+      sendUnitActionJson(uiUnitDetail.unitId, "{\"action\":\"load_device\",\"device_id\":0}", "Entlade Spule...");
+    }, LV_EVENT_CLICKED, nullptr);
+  }
+
+  if (devs.empty()) {
+    lv_obj_t *lNo = lv_label_create(cont);
+    lv_label_set_text(lNo, "Bitte einmal kurz die Geräteliste öffnen, um Geräte zu laden.");
+    lv_obj_set_style_text_color(lNo, COL_MUTED, 0);
+    return;
+  }
+
+  for (const auto &d : devs) {
+    int heads = d.toolheadsCount < 1 ? 1 : (d.toolheadsCount > 6 ? 6 : d.toolheadsCount);
+    lv_obj_t *row = createStyledCard(cont, 588, 66, 12);
+    lv_obj_set_style_bg_color(row, COL_CARD_DARK, 0);
+    lv_obj_set_style_pad_all(row, 10, 0);
+
+    lv_obj_t *lD = lv_label_create(row);
+    String dn = d.name.length() > 26 ? (d.name.substring(0, 23) + "...") : d.name;
+    lv_label_set_text(lD, dn.c_str());
+    lv_obj_set_style_text_font(lD, &fb_font_de_16, 0);
+    lv_obj_set_style_text_color(lD, COL_TEXT, 0);
+    lv_obj_align(lD, LV_ALIGN_LEFT_MID, 4, 0);
+
+    for (int h = 0; h < heads; h++) {
+      lv_obj_t *bh = lv_btn_create(row);
+      lv_obj_set_size(bh, 54, 38);
+      lv_obj_align(bh, LV_ALIGN_RIGHT_MID, -(heads - 1 - h) * 60, 0);
+      lv_obj_set_style_bg_color(bh, COL_BLUE, 0);
+      lv_obj_set_style_radius(bh, 8, 0);
+      lv_obj_t *lh = lv_label_create(bh);
+      lv_label_set_text(lh, ("T" + String(h)).c_str());
+      lv_obj_set_style_text_font(lh, &fb_font_de_14, 0);
+      lv_obj_set_style_text_color(lh, COL_WHITE, 0);
+      lv_obj_center(lh);
+      uint32_t packed = (((uint32_t)d.id) << 8) | ((uint32_t)h & 0xFF);
+      lv_obj_add_event_cb(bh, [](lv_event_t *e) {
+        uint32_t pk = (uint32_t)(uintptr_t)lv_event_get_user_data(e);
+        int devId = (int)(pk >> 8);
+        int hIdx  = (int)(pk & 0xFF);
+        String body = "{\"action\":\"load_device\",\"device_id\":" + String(devId) + ",\"head_index\":" + String(hIdx) + "}";
+        sendUnitActionJson(uiUnitDetail.unitId, body, "Lade Spule in Gerät...");
+      }, LV_EVENT_CLICKED, (void *)(uintptr_t)packed);
+    }
+  }
+}
+
+static void openMarkEmptyModal() {
+  closeUnitModal();
+  unitModalOverlay = lv_obj_create(scrUnitDetail);
+  lv_obj_set_size(unitModalOverlay, SCREEN_W, SCREEN_H);
+  lv_obj_set_pos(unitModalOverlay, 0, 0);
+  lv_obj_set_style_bg_color(unitModalOverlay, lv_color_hex(0x020617), 0);
+  lv_obj_set_style_bg_opa(unitModalOverlay, LV_OPA_80, 0);
+  lv_obj_set_style_border_width(unitModalOverlay, 0, 0);
+  lv_obj_set_style_radius(unitModalOverlay, 0, 0);
+  lv_obj_clear_flag(unitModalOverlay, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *box = createStyledCard(unitModalOverlay, 540, 230);
+  lv_obj_center(box);
+
+  lv_obj_t *lH = lv_label_create(box);
+  lv_label_set_text(lH, LV_SYMBOL_WARNING "  Spule als leer markieren?");
+  lv_obj_set_style_text_font(lH, &fb_font_de_20, 0);
+  lv_obj_set_style_text_color(lH, COL_RED, 0);
+  lv_obj_set_pos(lH, 4, 4);
+
+  lv_obj_t *lInfo = lv_label_create(box);
+  lv_label_set_text(lInfo, "Restbestand wird auf 0 gebucht, die Spule entfernt\nund ein verknüpfter NFC-Tag automatisch freigegeben.");
+  lv_obj_set_style_text_font(lInfo, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lInfo, COL_MUTED, 0);
+  lv_obj_set_pos(lInfo, 4, 48);
+
+  lv_obj_t *bNo = lv_btn_create(box);
+  lv_obj_set_size(bNo, 160, 48);
+  lv_obj_align(bNo, LV_ALIGN_BOTTOM_LEFT, 4, 0);
+  lv_obj_set_style_bg_color(bNo, COL_BORDER, 0);
+  lv_obj_set_style_radius(bNo, 10, 0);
+  lv_obj_t *lN = lv_label_create(bNo);
+  lv_label_set_text(lN, "Abbrechen");
+  lv_obj_set_style_text_color(lN, COL_TEXT, 0);
+  lv_obj_center(lN);
+  lv_obj_add_event_cb(bNo, [](lv_event_t *) { closeUnitModal(); }, LV_EVENT_CLICKED, nullptr);
+
+  lv_obj_t *bYes = lv_btn_create(box);
+  lv_obj_set_size(bYes, 230, 48);
+  lv_obj_align(bYes, LV_ALIGN_BOTTOM_RIGHT, -4, 0);
+  lv_obj_set_style_bg_color(bYes, COL_RED, 0);
+  lv_obj_set_style_radius(bYes, 10, 0);
+  lv_obj_t *lY = lv_label_create(bYes);
+  lv_label_set_text(lY, LV_SYMBOL_TRASH "  Ja, als leer buchen");
+  lv_obj_set_style_text_color(lY, COL_WHITE, 0);
+  lv_obj_center(lY);
+  lv_obj_add_event_cb(bYes, [](lv_event_t *) {
+    sendUnitActionJson(uiUnitDetail.unitId, "{\"action\":\"mark_empty\"}", "Verbuche Spule als leer...");
+  }, LV_EVENT_CLICKED, nullptr);
+}
+
+void buildUnitDetailScreen() {
+  scrUnitDetail = lv_obj_create(nullptr);
+  lv_obj_set_style_bg_color(scrUnitDetail, COL_BG, 0);
+  lv_obj_set_style_bg_opa(scrUnitDetail, LV_OPA_COVER, 0);
+  lv_obj_clear_flag(scrUnitDetail, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *header = createSubScreenHeader(
+    scrUnitDetail,
+    "Spule",
+    [](lv_event_t *) {
+      closeUnitModal();
+      if (unitDetailBackTarget == SCR_MATERIAL_UNITS && selectedMaterialId > 0) {
+        openMaterialUnitsScreen(selectedMaterialId, "Spulen");
+      } else if (unitDetailBackTarget == SCR_HOME) {
+        openHomeScreen();
+      } else {
+        openMaterialsScreen();
+      }
+    },
+    &lblUnitDetailTitle
+  );
+
+  lv_obj_t *btnRef = lv_btn_create(header);
+  lv_obj_set_size(btnRef, 140, 38);
+  lv_obj_align(btnRef, LV_ALIGN_RIGHT_MID, 0, 0);
+  lv_obj_set_style_bg_color(btnRef, COL_PURPLE, 0);
+  lv_obj_set_style_radius(btnRef, 10, 0);
+  lv_obj_t *lRef = lv_label_create(btnRef);
+  lv_label_set_text(lRef, LV_SYMBOL_REFRESH "  Neu laden");
+  lv_obj_set_style_text_font(lRef, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lRef, COL_WHITE, 0);
+  lv_obj_center(lRef);
+  lv_obj_add_event_cb(btnRef, [](lv_event_t *) {
+    if (selectedUnitId > 0) enqueueNetJob(NET_JOB_FETCH_UNIT_DETAIL, false, "", selectedUnitId);
+  }, LV_EVENT_CLICKED, nullptr);
+
+  lblUnitActionFeedback = lv_label_create(header);
+  lv_label_set_text(lblUnitActionFeedback, "");
+  lv_obj_set_style_text_font(lblUnitActionFeedback, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lblUnitActionFeedback, COL_GREEN, 0);
+  lv_obj_align_to(lblUnitActionFeedback, btnRef, LV_ALIGN_OUT_LEFT_MID, -14, 0);
+
+  contUnitDetailBody = lv_obj_create(scrUnitDetail);
+  lv_obj_set_size(contUnitDetailBody, SCREEN_W - 24, SCREEN_H - 74);
+  lv_obj_align(contUnitDetailBody, LV_ALIGN_TOP_MID, 0, 68);
+  lv_obj_set_style_bg_opa(contUnitDetailBody, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(contUnitDetailBody, 0, 0);
+  lv_obj_set_style_pad_all(contUnitDetailBody, 6, 0);
+  lv_obj_set_style_pad_row(contUnitDetailBody, 12, 0);
+  lv_obj_set_flex_flow(contUnitDetailBody, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_scroll_dir(contUnitDetailBody, LV_DIR_VER);
+}
+
+void renderUnitDetailUI() {
+  if (!contUnitDetailBody) return;
+  lv_obj_clean(contUnitDetailBody);
+
+  String err;
+  TerminalUnitDetail u;
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+    err = netState.unitDetailError;
+    u = netState.unitDetail;
+    xSemaphoreGive(netState.mtx);
+  }
+
+  if (err.length() > 0) {
+    lv_obj_t *box = createStyledCard(contUnitDetailBody, 744, 110);
+    lv_obj_t *l = lv_label_create(box);
+    lv_label_set_text(l, err.c_str());
+    lv_obj_set_style_text_color(l, COL_RED, 0);
+    lv_obj_center(l);
+    return;
+  }
+
+  if (!u.valid) {
+    lv_obj_t *box = createStyledCard(contUnitDetailBody, 744, 110);
+    lv_obj_t *l = lv_label_create(box);
+    lv_label_set_text(l, "Lade Spulendetails...");
+    lv_obj_set_style_text_color(l, COL_MUTED, 0);
+    lv_obj_center(l);
+    return;
+  }
+
+  uiUnitDetail = u;
+  selectedUnitId = u.unitId;
+  if (lblUnitDetailTitle) {
+    String t = u.materialName.length() > 28 ? (u.materialName.substring(0, 25) + "...") : u.materialName;
+    lv_label_set_text(lblUnitDetailTitle, t.c_str());
+  }
+
+  // Haupt-Info-Karte der Spule
+  lv_obj_t *card = createStyledCard(contUnitDetailBody, 744, 212);
+
+  lv_obj_t *sw = lv_obj_create(card);
+  lv_obj_set_size(sw, 64, 64);
+  lv_obj_set_pos(sw, 2, 2);
+  lv_obj_set_style_bg_color(sw, parseHexColor(u.colorHex, COL_PURPLE), 0);
+  lv_obj_set_style_border_color(sw, COL_BORDER, 0);
+  lv_obj_set_style_border_width(sw, 2, 0);
+  lv_obj_set_style_radius(sw, 14, 0);
+  lv_obj_clear_flag(sw, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_t *lSw = lv_label_create(sw);
+  lv_label_set_text(lSw, u.unitNumber.c_str());
+  lv_obj_set_style_text_font(lSw, &fb_font_de_20, 0);
+  lv_obj_set_style_text_color(lSw, COL_WHITE, 0);
+  lv_obj_center(lSw);
+
+  lv_obj_t *lMat = lv_label_create(card);
+  lv_label_set_text(lMat, u.materialName.c_str());
+  lv_obj_set_style_text_font(lMat, &fb_font_de_20, 0);
+  lv_obj_set_style_text_color(lMat, COL_TEXT, 0);
+  lv_obj_set_pos(lMat, 82, 2);
+
+  String meta;
+  if (u.brand.length() > 0) meta += u.brand;
+  if (u.categoryName.length() > 0) { if (meta.length() > 0) meta += "  |  "; meta += u.categoryName; }
+  if (u.colorName.length() > 0) { if (meta.length() > 0) meta += "  |  "; meta += u.colorName; }
+  lv_obj_t *lMeta = lv_label_create(card);
+  lv_label_set_text(lMeta, meta.c_str());
+  lv_obj_set_style_text_font(lMeta, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lMeta, COL_MUTED, 0);
+  lv_obj_set_pos(lMeta, 82, 30);
+
+  // Status- & NFC-Pills rechts oben
+  lv_color_t stCol = (u.status == "drying") ? COL_AMBER : ((u.status == "opened") ? COL_GREEN : COL_BLUE);
+  lv_obj_t *stPill = lv_obj_create(card);
+  lv_obj_set_size(stPill, LV_SIZE_CONTENT, 30);
+  lv_obj_align(stPill, LV_ALIGN_TOP_RIGHT, 0, 2);
+  lv_obj_set_style_bg_color(stPill, stCol, 0);
+  lv_obj_set_style_bg_opa(stPill, LV_OPA_20, 0);
+  lv_obj_set_style_border_color(stPill, stCol, 0);
+  lv_obj_set_style_border_width(stPill, 1, 0);
+  lv_obj_set_style_radius(stPill, 15, 0);
+  lv_obj_set_style_pad_hor(stPill, 12, 0);
+  lv_obj_set_style_pad_ver(stPill, 4, 0);
+  lv_obj_clear_flag(stPill, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_t *lSt = lv_label_create(stPill);
+  lv_label_set_text(lSt, u.statusLabel.c_str());
+  lv_obj_set_style_text_font(lSt, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lSt, stCol, 0);
+  lv_obj_center(lSt);
+
+  // Fuellstandsbalken + Restgewicht
+  lv_color_t barCol = (u.remainingPercent < 20) ? COL_RED : ((u.remainingPercent < 50) ? COL_AMBER : COL_GREEN);
+  lv_obj_t *pBar = lv_bar_create(card);
+  lv_obj_set_size(pBar, 480, 18);
+  lv_obj_set_pos(pBar, 2, 86);
+  lv_bar_set_range(pBar, 0, 100);
+  lv_bar_set_value(pBar, u.remainingPercent, LV_ANIM_OFF);
+  lv_obj_set_style_bg_color(pBar, COL_CARD_DARK, LV_PART_MAIN);
+  lv_obj_set_style_bg_color(pBar, barCol, LV_PART_INDICATOR);
+  lv_obj_set_style_radius(pBar, 9, LV_PART_MAIN);
+  lv_obj_set_style_radius(pBar, 9, LV_PART_INDICATOR);
+
+  String remTxt = String((int)roundf(u.remainingAmount)) + " / " + String((int)roundf(u.initialAmount)) + " " + u.unitLabel + " (" + String(u.remainingPercent) + "%)";
+  lv_obj_t *lRem = lv_label_create(card);
+  lv_label_set_text(lRem, remTxt.c_str());
+  lv_obj_set_style_text_font(lRem, &fb_font_de_16, 0);
+  lv_obj_set_style_text_color(lRem, barCol, 0);
+  lv_obj_set_pos(lRem, 496, 84);
+
+  // Detail-Zeile 1: Lagerort, Drucker & NFC
+  String d1 = u.hasNfc ? ("NFC: " + u.nfcCode) : "NFC: nicht verknüpft";
+  if (u.assignedDeviceName.length() > 0) {
+    d1 += "   |   Geladen in: " + u.assignedDeviceName;
+    if (u.assignedHeadCode.length() > 0) d1 += " (" + u.assignedHeadCode + ")";
+  } else if (u.storageLocation.length() > 0) {
+    d1 += "   |   Lagerort: " + u.storageLocation;
+  }
+  lv_obj_t *lD1 = lv_label_create(card);
+  lv_label_set_text(lD1, d1.c_str());
+  lv_obj_set_style_text_font(lD1, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lD1, COL_TEXT, 0);
+  lv_obj_set_pos(lD1, 2, 122);
+
+  // Detail-Zeile 2: Drucktemperaturen (falls vorhanden)
+  String d2;
+  if (u.nozzleMin > 0 || u.nozzleMax > 0) {
+    d2 += "Düse: ";
+    if (u.nozzleMin > 0 && u.nozzleMax > 0 && u.nozzleMin != u.nozzleMax) {
+      d2 += String(u.nozzleMin) + "-" + String(u.nozzleMax) + " °C";
+    } else {
+      d2 += String(u.nozzleMax > 0 ? u.nozzleMax : u.nozzleMin) + " °C";
+    }
+  }
+  if (u.bedTemp > 0) {
+    if (d2.length() > 0) d2 += "   |   ";
+    d2 += "Bett: " + String(u.bedTemp) + " °C";
+  }
+  if (d2.length() == 0) d2 = "Tipp: Halte jederzeit eine andere NFC-Spule an den Leser, um direkt zu wechseln.";
+  lv_obj_t *lD2 = lv_label_create(card);
+  lv_label_set_text(lD2, d2.c_str());
+  lv_obj_set_style_text_font(lD2, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lD2, COL_MUTED, 0);
+  lv_obj_set_pos(lD2, 2, 152);
+
+  // 4 grosse Aktions-Buttons (wenn Freigabe materials_write aktiv!)
+  if (!u.canWrite) {
+    lv_obj_t *roBox = createStyledCard(contUnitDetailBody, 744, 68);
+    lv_obj_t *lRo = lv_label_create(roBox);
+    lv_label_set_text(lRo, "Nur Lesezugriff (Freigabe 'Material buchen & NFC zuweisen' in ForgeBase aktivieren).");
+    lv_obj_set_style_text_font(lRo, &fb_font_de_14, 0);
+    lv_obj_set_style_text_color(lRo, COL_MUTED, 0);
+    lv_obj_center(lRo);
+    return;
+  }
+
+  lv_obj_t *actRow = lv_obj_create(contUnitDetailBody);
+  lv_obj_set_size(actRow, 744, 154);
+  lv_obj_set_style_bg_opa(actRow, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(actRow, 0, 0);
+  lv_obj_set_style_pad_all(actRow, 0, 0);
+  lv_obj_clear_flag(actRow, LV_OBJ_FLAG_SCROLLABLE);
+
+  auto addActionBtn = [&](lv_coord_t x, lv_coord_t y, lv_coord_t w, lv_coord_t h,
+                          const char *txt, lv_color_t bg, lv_event_cb_t cb) {
+    lv_obj_t *b = lv_btn_create(actRow);
+    lv_obj_set_size(b, w, h);
+    lv_obj_set_pos(b, x, y);
+    lv_obj_set_style_bg_color(b, bg, 0);
+    lv_obj_set_style_radius(b, 14, 0);
+    lv_obj_set_style_shadow_width(b, 0, 0);
+    lv_obj_t *l = lv_label_create(b);
+    lv_label_set_text(l, txt);
+    lv_obj_set_style_text_font(l, &fb_font_de_16, 0);
+    lv_obj_set_style_text_color(l, COL_WHITE, 0);
+    lv_obj_center(l);
+    lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, nullptr);
+  };
+
+  addActionBtn(0,   0,  364, 68, LV_SYMBOL_EDIT "  Gewicht / Verbrauch", COL_BLUE, [](lv_event_t *) { openWeightActionModal(); });
+  addActionBtn(380, 0,  364, 68, LV_SYMBOL_UPLOAD "  In Drucker laden",  COL_GREEN, [](lv_event_t *) { openLoadDeviceModal(); });
+  addActionBtn(0,   80, 364, 68, LV_SYMBOL_REFRESH "  Status ändern",    COL_AMBER, [](lv_event_t *) { openStatusActionModal(); });
+  addActionBtn(380, 80, 364, 68, LV_SYMBOL_TRASH "  Als leer markieren", COL_RED,   [](lv_event_t *) { openMarkEmptyModal(); });
+}
+
+// ============================================================
+// SCREEN 4d: UNBEKANNTER NFC-TAG -> 1-TAP SPULEN-ZUWEISUNG
+// ============================================================
+void buildNfcAssignScreen() {
+  scrNfcAssign = lv_obj_create(nullptr);
+  lv_obj_set_style_bg_color(scrNfcAssign, COL_BG, 0);
+  lv_obj_set_style_bg_opa(scrNfcAssign, LV_OPA_COVER, 0);
+  lv_obj_clear_flag(scrNfcAssign, LV_OBJ_FLAG_SCROLLABLE);
+
+  createSubScreenHeader(
+    scrNfcAssign,
+    "Unbekannter NFC-Tag",
+    [](lv_event_t *) { openHomeScreen(); },
+    &lblNfcAssignTitle
+  );
+
+  contNfcAssignBody = lv_obj_create(scrNfcAssign);
+  lv_obj_set_size(contNfcAssignBody, SCREEN_W - 24, SCREEN_H - 74);
+  lv_obj_align(contNfcAssignBody, LV_ALIGN_TOP_MID, 0, 68);
+  lv_obj_set_style_bg_opa(contNfcAssignBody, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(contNfcAssignBody, 0, 0);
+  lv_obj_set_style_pad_all(contNfcAssignBody, 6, 0);
+  lv_obj_set_style_pad_row(contNfcAssignBody, 10, 0);
+  lv_obj_set_flex_flow(contNfcAssignBody, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_scroll_dir(contNfcAssignBody, LV_DIR_VER);
+}
+
+void renderNfcAssignUI() {
+  if (!contNfcAssignBody) return;
+  lv_obj_clean(contNfcAssignBody);
+
+  String uid, err;
+  bool canWrite = false;
+  std::vector<TerminalFreeUnitRow> freeUnits;
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+    uid = netState.nfcLookupUid;
+    err = netState.nfcLookupError;
+    canWrite = netState.nfcLookupCanWrite;
+    freeUnits = netState.nfcFreeUnits;
+    xSemaphoreGive(netState.mtx);
+  }
+
+  pendingAssignNfcUid = uid;
+  if (lblNfcAssignTitle) {
+    lv_label_set_text(lblNfcAssignTitle, ("Freier NFC-Tag: " + uid).c_str());
+  }
+
+  if (err.length() > 0) {
+    lv_obj_t *b = createStyledCard(contNfcAssignBody, 744, 100);
+    lv_obj_t *l = lv_label_create(b);
+    lv_label_set_text(l, err.c_str());
+    lv_obj_set_style_text_color(l, COL_RED, 0);
+    lv_obj_center(l);
+    return;
+  }
+
+  lv_obj_t *headCard = createStyledCard(contNfcAssignBody, 744, 74);
+  lv_obj_t *lInfo = lv_label_create(headCard);
+  if (!canWrite) {
+    lv_label_set_text(lInfo, "Dieser Tag ist noch keiner Spule zugewiesen (Schreibfreigabe im Terminal nicht aktiv).");
+    lv_obj_set_style_text_color(lInfo, COL_AMBER, 0);
+  } else if (freeUnits.empty()) {
+    lv_label_set_text(lInfo, "Dieser Tag ist frei, aber alle vorhandenen Spulen haben bereits einen NFC-Tag.");
+    lv_obj_set_style_text_color(lInfo, COL_MUTED, 0);
+  } else {
+    lv_label_set_text(lInfo, "Tag ist noch frei! Tippe unten eine Spule ohne NFC-Tag an, um sie direkt zu verknüpfen:");
+    lv_obj_set_style_text_color(lInfo, COL_TEXT, 0);
+  }
+  lv_obj_set_style_text_font(lInfo, &fb_font_de_14, 0);
+  lv_obj_align(lInfo, LV_ALIGN_LEFT_MID, 4, 0);
+
+  uiFreeUnits = freeUnits;
+  for (size_t i = 0; i < uiFreeUnits.size(); i++) {
+    const auto &u = uiFreeUnits[i];
+    lv_obj_t *card = lv_btn_create(contNfcAssignBody);
+    lv_obj_set_size(card, 744, 70);
+    lv_obj_set_style_bg_color(card, COL_CARD, 0);
+    lv_obj_set_style_bg_color(card, COL_PRESSED, LV_STATE_PRESSED);
+    lv_obj_set_style_border_color(card, COL_BORDER, 0);
+    lv_obj_set_style_border_width(card, 1, 0);
+    lv_obj_set_style_radius(card, 14, 0);
+    lv_obj_set_style_shadow_width(card, 0, 0);
+    lv_obj_set_style_pad_all(card, 10, 0);
+    lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *sw = lv_obj_create(card);
+    lv_obj_set_size(sw, 38, 38);
+    lv_obj_align(sw, LV_ALIGN_LEFT_MID, 2, 0);
+    lv_obj_set_style_bg_color(sw, parseHexColor(u.colorHex, COL_PURPLE), 0);
+    lv_obj_set_style_border_color(sw, COL_BORDER, 0);
+    lv_obj_set_style_border_width(sw, 2, 0);
+    lv_obj_set_style_radius(sw, 10, 0);
+    lv_obj_clear_flag(sw, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(sw, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *ln = lv_label_create(sw);
+    lv_label_set_text(ln, u.unitNumber.c_str());
+    lv_obj_set_style_text_font(ln, &fb_font_de_12, 0);
+    lv_obj_set_style_text_color(ln, COL_WHITE, 0);
+    lv_obj_center(ln);
+
+    lv_obj_t *lM = lv_label_create(card);
+    lv_label_set_text(lM, u.materialName.c_str());
+    lv_obj_set_style_text_font(lM, &fb_font_de_16, 0);
+    lv_obj_set_style_text_color(lM, COL_TEXT, 0);
+    lv_obj_set_pos(lM, 54, 2);
+    lv_obj_clear_flag(lM, LV_OBJ_FLAG_CLICKABLE);
+
+    String sub = u.brand;
+    if (u.categoryName.length() > 0) { if (sub.length() > 0) sub += "  |  "; sub += u.categoryName; }
+    sub += "  |  " + String((int)roundf(u.remainingAmount)) + " " + u.unitLabel;
+    lv_obj_t *lS = lv_label_create(card);
+    lv_label_set_text(lS, sub.c_str());
+    lv_obj_set_style_text_font(lS, &fb_font_de_14, 0);
+    lv_obj_set_style_text_color(lS, COL_MUTED, 0);
+    lv_obj_set_pos(lS, 54, 26);
+    lv_obj_clear_flag(lS, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_obj_t *lTag = lv_label_create(card);
+    lv_label_set_text(lTag, LV_SYMBOL_PLUS " Zuweisen");
+    lv_obj_set_style_text_font(lTag, &fb_font_de_14, 0);
+    lv_obj_set_style_text_color(lTag, COL_GREEN, 0);
+    lv_obj_align(lTag, LV_ALIGN_RIGHT_MID, -6, 0);
+    lv_obj_clear_flag(lTag, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_obj_add_event_cb(card, [](lv_event_t *e) {
+      size_t idx = (size_t)(uintptr_t)lv_event_get_user_data(e);
+      if (idx < uiFreeUnits.size() && pendingAssignNfcUid.length() > 0) {
+        int uId = uiFreeUnits[idx].unitId;
+        selectedUnitId = uId;
+        unitDetailBackTarget = SCR_MATERIALS;
+        String body = "{\"action\":\"assign_nfc\",\"nfc_code\":\"" + pendingAssignNfcUid + "\"}";
+        showNfcToast("Verknüpfe NFC-Tag...", COL_BLUE, 4000);
+        enqueueNetJob(NET_JOB_UNIT_ACTION, false, body, uId);
+      }
+    }, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
+  }
+}
+
+// ============================================================
+// SCREEN 5: NFC-READER DIAGNOSE-SCREEN (PN532 UART2 CHECK)
+// ============================================================
+void buildNfcScreen() {
+  scrNfc = lv_obj_create(nullptr);
+  lv_obj_set_style_bg_color(scrNfc, COL_BG, 0);
+  lv_obj_set_style_bg_opa(scrNfc, LV_OPA_COVER, 0);
+  lv_obj_clear_flag(scrNfc, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *header = createSubScreenHeader(
+    scrNfc,
+    "NFC-Reader (PN532 / UART2)",
+    [](lv_event_t *) { openHomeScreen(); }
+  );
+
+  lv_obj_t *btnReinit = lv_btn_create(header);
+  lv_obj_set_size(btnReinit, 168, 38);
+  lv_obj_align(btnReinit, LV_ALIGN_RIGHT_MID, 0, 0);
+  lv_obj_set_style_bg_color(btnReinit, COL_BORDER, 0);
+  lv_obj_set_style_radius(btnReinit, 10, 0);
+  lv_obj_t *lRe = lv_label_create(btnReinit);
+  lv_label_set_text(lRe, LV_SYMBOL_REFRESH "  Reader prüfen");
+  lv_obj_set_style_text_font(lRe, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lRe, COL_TEXT, 0);
+  lv_obj_center(lRe);
+  lv_obj_add_event_cb(btnReinit, [](lv_event_t *) {
+    requestNfcReinit();
+    updateNfcUI();
+  }, LV_EVENT_CLICKED, nullptr);
+
+  lv_obj_t *card = createStyledCard(scrNfc, SCREEN_W - 40, 380);
+  lv_obj_align(card, LV_ALIGN_TOP_MID, 0, 80);
+
+  lblNfcReaderInfo = lv_label_create(card);
+  lv_label_set_text(lblNfcReaderInfo, "Initialisiere PN532...");
+  lv_obj_set_style_text_font(lblNfcReaderInfo, &fb_font_de_16, 0);
+  lv_obj_set_style_text_color(lblNfcReaderInfo, COL_MUTED, 0);
+  lv_obj_set_pos(lblNfcReaderInfo, 4, 6);
+
+  boxNfcTag = lv_obj_create(card);
+  lv_obj_set_size(boxNfcTag, SCREEN_W - 76, 280);
+  lv_obj_set_pos(boxNfcTag, 2, 48);
+  lv_obj_set_style_bg_color(boxNfcTag, COL_CARD_DARK, 0);
+  lv_obj_set_style_border_color(boxNfcTag, COL_BORDER, 0);
+  lv_obj_set_style_border_width(boxNfcTag, 1, 0);
+  lv_obj_set_style_radius(boxNfcTag, 14, 0);
+  lv_obj_set_style_pad_all(boxNfcTag, 20, 0);
+  lv_obj_clear_flag(boxNfcTag, LV_OBJ_FLAG_SCROLLABLE);
+
+  lblNfcUid = lv_label_create(boxNfcTag);
+  lv_label_set_text(lblNfcUid, "Warte auf NFC-Karte...");
+  lv_obj_set_style_text_font(lblNfcUid, &fb_font_de_24, 0);
+  lv_obj_set_style_text_color(lblNfcUid, COL_MUTED, 0);
+  lv_obj_set_pos(lblNfcUid, 0, 14);
+
+  lblNfcMeta = lv_label_create(boxNfcTag);
+  lv_label_set_text(lblNfcMeta, "Unterstützt: NTAG213/215/216, Mifare Classic/Ultralight, Bambu RFID");
+  lv_obj_set_style_text_font(lblNfcMeta, &fb_font_de_16, 0);
+  lv_obj_set_style_text_color(lblNfcMeta, COL_TEXT, 0);
+  lv_obj_set_pos(lblNfcMeta, 0, 82);
+
+  lblNfcExtra = lv_label_create(boxNfcTag);
+  lv_label_set_text(lblNfcExtra, "Material-Buchung ueber NFC folgt im nächsten Ausbauschritt.");
+  lv_obj_set_style_text_font(lblNfcExtra, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lblNfcExtra, COL_MUTED, 0);
+  lv_obj_set_pos(lblNfcExtra, 0, 134);
+}
+
+// ============================================================
+// WLAN-SCAN-POPUP
+// ============================================================
+static void closeWifiScanModal() {
+  if (wifiScanModal) {
+    lv_obj_del(wifiScanModal);
+    wifiScanModal = nullptr;
+  }
+}
+
+static void showWifiScanResultsModal(const std::vector<String> &ssids, const std::vector<String> &labels) {
+  closeWifiScanModal();
+  uiScannedSsids = ssids;
+
+  wifiScanModal = lv_obj_create(scrSettings);
+  lv_obj_set_size(wifiScanModal, SCREEN_W, SCREEN_H);
+  lv_obj_set_pos(wifiScanModal, 0, 0);
+  lv_obj_set_style_bg_color(wifiScanModal, lv_color_hex(0x020617), 0);
+  lv_obj_set_style_bg_opa(wifiScanModal, LV_OPA_80, 0);
+  lv_obj_set_style_border_width(wifiScanModal, 0, 0);
+  lv_obj_set_style_radius(wifiScanModal, 0, 0);
+  lv_obj_clear_flag(wifiScanModal, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *box = createStyledCard(wifiScanModal, 580, 390);
+  lv_obj_center(box);
+
+  lv_obj_t *lblHead = lv_label_create(box);
+  lv_label_set_text(lblHead, LV_SYMBOL_WIFI "  Gefundene 2,4-GHz-WLANs");
+  lv_obj_set_style_text_font(lblHead, &fb_font_de_20, 0);
+  lv_obj_set_style_text_color(lblHead, COL_TEXT, 0);
+  lv_obj_align(lblHead, LV_ALIGN_TOP_LEFT, 4, 0);
+
+  lv_obj_t *btnClose = lv_btn_create(box);
+  lv_obj_set_size(btnClose, 120, 36);
+  lv_obj_align(btnClose, LV_ALIGN_TOP_RIGHT, 0, -4);
+  lv_obj_set_style_bg_color(btnClose, COL_BORDER, 0);
+  lv_obj_set_style_radius(btnClose, 8, 0);
+  lv_obj_t *lCl = lv_label_create(btnClose);
+  lv_label_set_text(lCl, "Schließen");
+  lv_obj_center(lCl);
+  lv_obj_add_event_cb(btnClose, [](lv_event_t *) { closeWifiScanModal(); }, LV_EVENT_CLICKED, nullptr);
+
+  lv_obj_t *list = lv_list_create(box);
+  lv_obj_set_size(list, 540, 270);
+  lv_obj_align(list, LV_ALIGN_TOP_MID, 0, 44);
+  lv_obj_set_style_bg_color(list, COL_CARD_DARK, 0);
+  lv_obj_set_style_border_color(list, COL_BORDER, 0);
+  lv_obj_set_style_radius(list, 10, 0);
+
+  if (uiScannedSsids.empty()) {
+    lv_list_add_text(list, "Keine sichtbaren 2,4-GHz-Netze gefunden.");
+  } else {
+    for (size_t i = 0; i < uiScannedSsids.size(); i++) {
+      lv_obj_t *btn = lv_list_add_btn(list, LV_SYMBOL_WIFI, labels[i].c_str());
+      lv_obj_set_style_bg_color(btn, COL_CARD_DARK, 0);
+      lv_obj_set_style_text_color(btn, COL_TEXT, 0);
+      lv_obj_add_event_cb(btn, [](lv_event_t *e) {
+        size_t idx = (size_t)(uintptr_t)lv_event_get_user_data(e);
+        if (idx < uiScannedSsids.size() && taSsid) {
+          lv_textarea_set_text(taSsid, uiScannedSsids[idx].c_str());
+          if (cbHiddenWifi) lv_obj_clear_state(cbHiddenWifi, LV_STATE_CHECKED);
+        }
+        closeWifiScanModal();
+      }, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
+    }
+  }
+}
+
+// ============================================================
+// SCREEN 5: EINSTELLUNGEN (3 TABS: WLAN | FORGEBASE | ENERGIE)
+// ============================================================
+static lv_obj_t *settingsTabview = nullptr;
+
+struct FieldMeta {
+  const char *title;
+  bool isSecret;
+  bool numericOnly;
+};
+
+static const FieldMeta META_SSID = {"WLAN-Name (SSID)", false, false};
+static const FieldMeta META_PASS = {"WLAN-Passwort", true, false};
+static const FieldMeta META_HOST = {"ForgeBase Server IP / Hostname", false, false};
+static const FieldMeta META_PORT = {"ForgeBase Backend Port", false, true};
+static const FieldMeta META_PAIR = {"6-stelliger Kopplungs-Code (aus ForgeBase)", false, true};
+
+static void field_click_cb(lv_event_t *e) {
+  lv_obj_t *ta = lv_event_get_target(e);
+  const FieldMeta *meta = (const FieldMeta *)lv_event_get_user_data(e);
+  if (meta) openInputEditor(ta, meta->title, meta->isSecret, meta->numericOnly);
+}
+
+static lv_obj_t *createEditableField(lv_obj_t *parent, const char *labelTxt, const char *placeholder,
+                                     lv_coord_t x, lv_coord_t y, lv_coord_t w, const FieldMeta *meta) {
+  lv_obj_t *lbl = lv_label_create(parent);
+  lv_label_set_text(lbl, labelTxt);
+  lv_obj_set_style_text_font(lbl, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lbl, COL_MUTED, 0);
+  lv_obj_set_pos(lbl, x, y);
+
+  lv_obj_t *ta = lv_textarea_create(parent);
+  lv_obj_set_size(ta, w, 44);
+  lv_obj_set_pos(ta, x, y + 22);
+  lv_textarea_set_one_line(ta, true);
+  lv_textarea_set_placeholder_text(ta, placeholder);
+  lv_textarea_set_password_mode(ta, meta->isSecret);
+  lv_textarea_set_cursor_click_pos(ta, false);
+  lv_obj_set_style_bg_color(ta, COL_CARD_DARK, 0);
+  lv_obj_set_style_border_color(ta, COL_BORDER, 0);
+  lv_obj_set_style_text_color(ta, COL_TEXT, 0);
+  lv_obj_set_style_radius(ta, 10, 0);
+  lv_obj_clear_flag(ta, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_event_cb(ta, field_click_cb, LV_EVENT_CLICKED, (void *)meta);
+  return ta;
+}
+
+static void applyFormToConfig() {
+  if (taSsid) cfg.wifiSsid = String(lv_textarea_get_text(taSsid));
+  if (taPass) cfg.wifiPass = String(lv_textarea_get_text(taPass));
+  if (cbHiddenWifi) cfg.wifiHidden = lv_obj_has_state(cbHiddenWifi, LV_STATE_CHECKED);
+  if (taHost) cfg.fbHost = String(lv_textarea_get_text(taHost));
+  if (taPort) {
+    int p = String(lv_textarea_get_text(taPort)).toInt();
+    cfg.fbPort = (p > 0 && p <= 65535) ? (uint16_t)p : 8090;
+  }
+  if (ddSleepDelay) {
+    static const uint16_t sleepValues[] = {0, 30, 60, 120, 300};
+    uint16_t idx = lv_dropdown_get_selected(ddSleepDelay);
+    cfg.screenOffSec = (idx < 5) ? sleepValues[idx] : 120;
+  }
+  if (ddWifiPower) {
+    cfg.wifiPowerMode = (uint8_t)lv_dropdown_get_selected(ddWifiPower);
+  }
+  if (ddAutoRefresh) {
+    static const uint16_t refValues[] = {0, 10, 30, 60, 120};
+    uint16_t idx = lv_dropdown_get_selected(ddAutoRefresh);
+    cfg.autoRefreshSec = (idx < 5) ? refValues[idx] : 30;
+  }
+  if (ddThemeMode) {
+    cfg.lightMode = (lv_dropdown_get_selected(ddThemeMode) == 1);
+  }
+  if (ddRotation) {
+    cfg.rotate180 = (lv_dropdown_get_selected(ddRotation) == 1);
+  }
+  if (sliderBrightness) {
+    int v = (int)lv_slider_get_value(sliderBrightness);
+    if (v < 25) v = 25;
+    if (v > 100) v = 100;
+    cfg.brightnessPct = (uint8_t)v;
+  }
+  cfg.wifiSsid.trim();
+  cfg.fbHost.trim();
+}
+
+static void refreshPairInfoLabel() {
+  if (!lblPairInfo) return;
+  if (cfg.fbToken.length() > 0) {
+    String txt = LV_SYMBOL_OK "  Gekoppelt als: ";
+    txt += cfg.fbTerminalName.length() > 0 ? cfg.fbTerminalName : "ForgeBase Terminal";
+    lv_label_set_text(lblPairInfo, txt.c_str());
+    lv_obj_set_style_text_color(lblPairInfo, COL_GREEN, 0);
+  } else {
+    lv_label_set_text(lblPairInfo, LV_SYMBOL_WARNING "  Noch nicht gekoppelt (Code aus ForgeBase -> Externe Geräte)");
+    lv_obj_set_style_text_color(lblPairInfo, COL_AMBER, 0);
+  }
+}
+
+static void syncConfigToSettingsForm() {
+  if (taSsid) lv_textarea_set_text(taSsid, cfg.wifiSsid.c_str());
+  if (taPass) lv_textarea_set_text(taPass, cfg.wifiPass.c_str());
+  if (cbHiddenWifi) {
+    if (cfg.wifiHidden) lv_obj_add_state(cbHiddenWifi, LV_STATE_CHECKED);
+    else lv_obj_clear_state(cbHiddenWifi, LV_STATE_CHECKED);
+  }
+  if (taHost) lv_textarea_set_text(taHost, cfg.fbHost.c_str());
+  if (taPort) lv_textarea_set_text(taPort, String(cfg.fbPort).c_str());
+  if (taPairCode) lv_textarea_set_text(taPairCode, "");
+  refreshPairInfoLabel();
+
+  if (ddSleepDelay) {
+    uint16_t idx = 3;
+    if (cfg.screenOffSec == 0) idx = 0;
+    else if (cfg.screenOffSec <= 30) idx = 1;
+    else if (cfg.screenOffSec <= 60) idx = 2;
+    else if (cfg.screenOffSec <= 120) idx = 3;
+    else idx = 4;
+    lv_dropdown_set_selected(ddSleepDelay, idx);
+  }
+  if (ddWifiPower) {
+    lv_dropdown_set_selected(ddWifiPower, cfg.wifiPowerMode == 1 ? 1 : 0);
+  }
+  if (ddAutoRefresh) {
+    uint16_t idx = 2; // 30s
+    if (cfg.autoRefreshSec == 0) idx = 0;
+    else if (cfg.autoRefreshSec <= 10) idx = 1;
+    else if (cfg.autoRefreshSec <= 30) idx = 2;
+    else if (cfg.autoRefreshSec <= 60) idx = 3;
+    else idx = 4;
+    lv_dropdown_set_selected(ddAutoRefresh, idx);
+  }
+  if (ddThemeMode) {
+    lv_dropdown_set_selected(ddThemeMode, cfg.lightMode ? 1 : 0);
+  }
+  if (ddRotation) {
+    lv_dropdown_set_selected(ddRotation, cfg.rotate180 ? 1 : 0);
+  }
+  if (sliderBrightness) {
+    lv_slider_set_value(sliderBrightness, cfg.brightnessPct, LV_ANIM_OFF);
+  }
+  if (lblBrightnessVal) {
+    lv_label_set_text(lblBrightnessVal, (String(cfg.brightnessPct) + " %").c_str());
+  }
+}
+
+void buildSettingsScreen() {
+  scrSettings = lv_obj_create(nullptr);
+  lv_obj_set_style_bg_color(scrSettings, COL_BG, 0);
+  lv_obj_set_style_bg_opa(scrSettings, LV_OPA_COVER, 0);
+  lv_obj_clear_flag(scrSettings, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *header = createSubScreenHeader(
+    scrSettings,
+    LV_SYMBOL_SETTINGS "  Einstellungen",
+    [](lv_event_t *) {
+      closeInputEditor(false);
+      closeWifiScanModal();
+      openHomeScreen();
+    }
+  );
+
+  lblSettingsStatus = lv_label_create(header);
+  lv_label_set_text(lblSettingsStatus, "");
+  lv_obj_set_style_text_font(lblSettingsStatus, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lblSettingsStatus, COL_GREEN, 0);
+  lv_obj_align(lblSettingsStatus, LV_ALIGN_RIGHT_MID, 0, 0);
+
+  settingsTabview = lv_tabview_create(scrSettings, LV_DIR_TOP, 46);
+  lv_obj_set_size(settingsTabview, SCREEN_W - 32, SCREEN_H - 76);
+  lv_obj_align(settingsTabview, LV_ALIGN_TOP_MID, 0, 68);
+  lv_obj_set_style_bg_color(settingsTabview, COL_CARD, 0);
+  lv_obj_set_style_border_color(settingsTabview, COL_BORDER, 0);
+  lv_obj_set_style_border_width(settingsTabview, 1, 0);
+  lv_obj_set_style_radius(settingsTabview, 14, 0);
+  lv_obj_clear_flag(lv_tabview_get_content(settingsTabview), LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *tabWifi   = lv_tabview_add_tab(settingsTabview, LV_SYMBOL_WIFI "  WLAN");
+  lv_obj_t *tabServer = lv_tabview_add_tab(settingsTabview, LV_SYMBOL_HOME "  ForgeBase");
+  lv_obj_t *tabPower  = lv_tabview_add_tab(settingsTabview, LV_SYMBOL_BATTERY_FULL "  Energie");
+  lv_obj_t *tabUpdate = lv_tabview_add_tab(settingsTabview, LV_SYMBOL_DOWNLOAD "  Update");
+  lv_obj_clear_flag(tabWifi, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_clear_flag(tabServer, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_clear_flag(tabPower, LV_OBJ_FLAG_SCROLLABLE);
+
+  // --- TAB 1: WLAN ---
+  taSsid = createEditableField(tabWifi, "WLAN-Name (SSID - zum Bearbeiten antippen)", "SSID eintippen oder scannen", 10, 4, 460, &META_SSID);
+
+  lv_obj_t *btnScanWifi = lv_btn_create(tabWifi);
+  lv_obj_set_size(btnScanWifi, 150, 44);
+  lv_obj_set_pos(btnScanWifi, 484, 26);
+  lv_obj_set_style_bg_color(btnScanWifi, COL_BORDER, 0);
+  lv_obj_set_style_radius(btnScanWifi, 10, 0);
+  lv_obj_t *lScan = lv_label_create(btnScanWifi);
+  lv_label_set_text(lScan, LV_SYMBOL_REFRESH "  Suchen");
+  lv_obj_set_style_text_color(lScan, COL_TEXT, 0);
+  lv_obj_center(lScan);
+  lv_obj_add_event_cb(btnScanWifi, [](lv_event_t *) {
+    if (enqueueNetJob(NET_JOB_WIFI_SCAN, true)) {
+      lv_label_set_text(lblSettingsStatus, "Suche 2,4-GHz-WLANs...");
+      lv_obj_set_style_text_color(lblSettingsStatus, COL_MUTED, 0);
+    }
+  }, LV_EVENT_CLICKED, nullptr);
+
+  taPass = createEditableField(tabWifi, "WLAN-Passwort (zum Bearbeiten antippen)", "Passwort eingeben", 10, 82, 460, &META_PASS);
+
+  lv_obj_t *cbShowPass = lv_checkbox_create(tabWifi);
+  lv_checkbox_set_text(cbShowPass, "Anzeigen");
+  lv_obj_set_pos(cbShowPass, 488, 114);
+  lv_obj_add_event_cb(cbShowPass, [](lv_event_t *e) {
+    bool checked = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
+    if (taPass) lv_textarea_set_password_mode(taPass, !checked);
+  }, LV_EVENT_VALUE_CHANGED, nullptr);
+
+  cbHiddenWifi = lv_checkbox_create(tabWifi);
+  lv_checkbox_set_text(cbHiddenWifi, "Unsichtbares WLAN (Hidden SSID)");
+  lv_obj_set_pos(cbHiddenWifi, 10, 162);
+
+  lv_obj_t *btnSaveWifi = lv_btn_create(tabWifi);
+  lv_obj_set_size(btnSaveWifi, 260, 48);
+  lv_obj_set_pos(btnSaveWifi, 10, 210);
+  lv_obj_set_style_bg_color(btnSaveWifi, COL_BLUE, 0);
+  lv_obj_set_style_radius(btnSaveWifi, 10, 0);
+  lv_obj_t *lSW = lv_label_create(btnSaveWifi);
+  lv_label_set_text(lSW, LV_SYMBOL_OK "  Speichern & verbinden");
+  lv_obj_center(lSW);
+  lv_obj_add_event_cb(btnSaveWifi, [](lv_event_t *) {
+    applyFormToConfig();
+    saveConfig();
+    if (enqueueNetJob(NET_JOB_WIFI_CONNECT, true)) {
+      lv_label_set_text(lblSettingsStatus, cfg.wifiHidden ? "Suche unsichtbares WLAN..." : "Verbinde mit WLAN...");
+      lv_obj_set_style_text_color(lblSettingsStatus, COL_MUTED, 0);
+    }
+  }, LV_EVENT_CLICKED, nullptr);
+
+  lv_obj_t *lblWifiNote = lv_label_create(tabWifi);
+  lv_label_set_text(lblWifiNote, "Hinweis: ESP32-S3 nutzt 2,4 GHz (Kanäle 1-13)");
+  lv_obj_set_style_text_font(lblWifiNote, &fb_font_de_12, 0);
+  lv_obj_set_style_text_color(lblWifiNote, COL_MUTED, 0);
+  lv_obj_set_pos(lblWifiNote, 286, 226);
+
+  // --- TAB 2: FORGEBASE (SERVER + 6-STELLIGER KOPPLUNGS-CODE) ---
+  taHost = createEditableField(tabServer, "ForgeBase Server IP / Hostname", "z. B. 192.168.178.10", 10, 6, 440, &META_HOST);
+  taPort = createEditableField(tabServer, "Port", "8090", 470, 6, 160, &META_PORT);
+
+  taPairCode = createEditableField(tabServer, "6-stelliger Kopplungs-Code (ForgeBase -> Externe Geräte)", "z. B. 482917", 10, 84, 300, &META_PAIR);
+
+  lv_obj_t *btnPair = lv_btn_create(tabServer);
+  lv_obj_set_size(btnPair, 210, 44);
+  lv_obj_set_pos(btnPair, 330, 106);
+  lv_obj_set_style_bg_color(btnPair, COL_GREEN, 0);
+  lv_obj_set_style_radius(btnPair, 10, 0);
+  lv_obj_t *lPair = lv_label_create(btnPair);
+  lv_label_set_text(lPair, LV_SYMBOL_OK "  Koppeln");
+  lv_obj_center(lPair);
+  lv_obj_add_event_cb(btnPair, [](lv_event_t *) {
+    applyFormToConfig();
+    saveConfig();
+    String code = taPairCode ? String(lv_textarea_get_text(taPairCode)) : "";
+    if (enqueueNetJob(NET_JOB_PAIR_TERMINAL, true, code)) {
+      lv_label_set_text(lblSettingsStatus, "Kopple mit ForgeBase...");
+      lv_obj_set_style_text_color(lblSettingsStatus, COL_MUTED, 0);
+    }
+  }, LV_EVENT_CLICKED, nullptr);
+
+  lblPairInfo = lv_label_create(tabServer);
+  lv_label_set_text(lblPairInfo, "");
+  lv_obj_set_style_text_font(lblPairInfo, &fb_font_de_14, 0);
+  lv_obj_set_pos(lblPairInfo, 10, 168);
+
+  lv_obj_t *btnTestSrv = lv_btn_create(tabServer);
+  lv_obj_set_size(btnTestSrv, 260, 46);
+  lv_obj_set_pos(btnTestSrv, 10, 208);
+  lv_obj_set_style_bg_color(btnTestSrv, COL_BLUE, 0);
+  lv_obj_set_style_radius(btnTestSrv, 10, 0);
+  lv_obj_t *lTS = lv_label_create(btnTestSrv);
+  lv_label_set_text(lTS, LV_SYMBOL_REFRESH "  Verbindung testen");
+  lv_obj_center(lTS);
+  lv_obj_add_event_cb(btnTestSrv, [](lv_event_t *) {
+    applyFormToConfig();
+    saveConfig();
+    if (enqueueNetJob(NET_JOB_BACKEND_TEST, true)) {
+      lv_label_set_text(lblSettingsStatus, "Prüfe ForgeBase...");
+      lv_obj_set_style_text_color(lblSettingsStatus, COL_MUTED, 0);
+    }
+  }, LV_EVENT_CLICKED, nullptr);
+
+  // --- TAB 3: DISPLAY & ENERGIE (HELL/DUNKEL, HELLIGKEIT, STANDBY, AUTO-REFRESH, WLAN) ---
+  lv_obj_t *lblTheme = lv_label_create(tabPower);
+  lv_label_set_text(lblTheme, "Design-Modus:");
+  lv_obj_set_style_text_font(lblTheme, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lblTheme, COL_MUTED, 0);
+  lv_obj_set_pos(lblTheme, 10, 4);
+
+  ddThemeMode = lv_dropdown_create(tabPower);
+  lv_dropdown_set_options(ddThemeMode, "Dunkel (Dark Mode)\nHell (Light Mode)");
+  lv_obj_set_size(ddThemeMode, 310, 42);
+  lv_obj_set_pos(ddThemeMode, 10, 26);
+
+  lv_obj_t *lblBri = lv_label_create(tabPower);
+  lv_label_set_text(lblBri, "Helligkeit (Dimmer):");
+  lv_obj_set_style_text_font(lblBri, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lblBri, COL_MUTED, 0);
+  lv_obj_set_pos(lblBri, 356, 4);
+
+  lblBrightnessVal = lv_label_create(tabPower);
+  lv_label_set_text(lblBrightnessVal, "100 %");
+  lv_obj_set_style_text_font(lblBrightnessVal, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lblBrightnessVal, COL_TEXT, 0);
+  lv_obj_set_pos(lblBrightnessVal, 636, 4);
+
+  sliderBrightness = lv_slider_create(tabPower);
+  lv_slider_set_range(sliderBrightness, 25, 100);
+  lv_slider_set_value(sliderBrightness, cfg.brightnessPct, LV_ANIM_OFF);
+  lv_obj_set_size(sliderBrightness, 326, 16);
+  lv_obj_set_pos(sliderBrightness, 356, 38);
+  lv_obj_set_style_bg_color(sliderBrightness, COL_BORDER, LV_PART_MAIN);
+  lv_obj_set_style_bg_color(sliderBrightness, COL_BLUE, LV_PART_INDICATOR);
+  lv_obj_set_style_bg_color(sliderBrightness, COL_BLUE, LV_PART_KNOB);
+  lv_obj_add_event_cb(sliderBrightness, [](lv_event_t *e) {
+    int v = (int)lv_slider_get_value(lv_event_get_target(e));
+    if (v < 25) v = 25;
+    if (v > 100) v = 100;
+    cfg.brightnessPct = (uint8_t)v;
+    if (lblBrightnessVal) {
+      lv_label_set_text(lblBrightnessVal, (String(v) + " %").c_str());
+    }
+    applyBrightnessOverlay(cfg.brightnessPct);
+  }, LV_EVENT_VALUE_CHANGED, nullptr);
+
+  lv_obj_t *lblSleep = lv_label_create(tabPower);
+  lv_label_set_text(lblSleep, "Display ausschalten (Standby):");
+  lv_obj_set_style_text_font(lblSleep, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lblSleep, COL_MUTED, 0);
+  lv_obj_set_pos(lblSleep, 10, 82);
+
+  ddSleepDelay = lv_dropdown_create(tabPower);
+  lv_dropdown_set_options(ddSleepDelay, "Nie\nNach 30 Sekunden\nNach 1 Minute\nNach 2 Minuten\nNach 5 Minuten");
+  lv_obj_set_size(ddSleepDelay, 310, 42);
+  lv_obj_set_pos(ddSleepDelay, 10, 104);
+
+  lv_obj_t *lblRef = lv_label_create(tabPower);
+  lv_label_set_text(lblRef, "Auto-Refresh (Geräteliste):");
+  lv_obj_set_style_text_font(lblRef, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lblRef, COL_MUTED, 0);
+  lv_obj_set_pos(lblRef, 356, 82);
+
+  ddAutoRefresh = lv_dropdown_create(tabPower);
+  lv_dropdown_set_options(ddAutoRefresh, "Manuell (Aus)\nAlle 10 Sekunden\nAlle 30 Sekunden\nAlle 60 Sekunden\nAlle 2 Minuten");
+  lv_obj_set_size(ddAutoRefresh, 326, 42);
+  lv_obj_set_pos(ddAutoRefresh, 356, 104);
+
+  lv_obj_t *lblPM = lv_label_create(tabPower);
+  lv_label_set_text(lblPM, "WLAN-Energiesparmodus:");
+  lv_obj_set_style_text_font(lblPM, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lblPM, COL_MUTED, 0);
+  lv_obj_set_pos(lblPM, 10, 160);
+
+  ddWifiPower = lv_dropdown_create(tabPower);
+  lv_dropdown_set_options(ddWifiPower,
+    "USB-Netzteil (sofort wach)\n"
+    "Akku-Sparmodus (WLAN im Standby aus)");
+  lv_obj_set_size(ddWifiPower, 310, 42);
+  lv_obj_set_pos(ddWifiPower, 10, 182);
+
+  lv_obj_t *lblRot = lv_label_create(tabPower);
+  lv_label_set_text(lblRot, "Bildschirm-Ausrichtung:");
+  lv_obj_set_style_text_font(lblRot, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lblRot, COL_MUTED, 0);
+  lv_obj_set_pos(lblRot, 356, 160);
+
+  ddRotation = lv_dropdown_create(tabPower);
+  lv_dropdown_set_options(ddRotation, "Normal (0°)\nGedreht (180° / über Kopf)");
+  lv_obj_set_size(ddRotation, 326, 42);
+  lv_obj_set_pos(ddRotation, 356, 182);
+
+  lv_obj_t *lblPwrHint = lv_label_create(tabPower);
+  lv_label_set_text(lblPwrHint, "Helligkeit & 180°-Drehung werden sofort nach\nSpeichern aktiv und dauerhaft gespeichert.");
+  lv_obj_set_style_text_font(lblPwrHint, &fb_font_de_12, 0);
+  lv_obj_set_style_text_color(lblPwrHint, COL_MUTED, 0);
+  lv_obj_set_pos(lblPwrHint, 10, 242);
+
+  lv_obj_t *btnSavePower = lv_btn_create(tabPower);
+  lv_obj_set_size(btnSavePower, 234, 44);
+  lv_obj_set_pos(btnSavePower, 448, 238);
+  lv_obj_set_style_bg_color(btnSavePower, COL_GREEN, 0);
+  lv_obj_set_style_radius(btnSavePower, 10, 0);
+  lv_obj_t *lSP = lv_label_create(btnSavePower);
+  lv_label_set_text(lSP, LV_SYMBOL_OK "  Speichern");
+  lv_obj_set_style_text_color(lSP, COL_WHITE, 0);
+  lv_obj_center(lSP);
+  lv_obj_add_event_cb(btnSavePower, [](lv_event_t *) {
+    bool prevLight = cfg.lightMode;
+    applyFormToConfig();
+    saveConfig();
+    applyBrightnessOverlay(cfg.brightnessPct);
+    applyRotation180(cfg.rotate180);
+    if (WiFi.getMode() != WIFI_OFF) {
+      WiFi.setSleep(false);
+      esp_wifi_set_ps(WIFI_PS_NONE);
+    }
+    if (cfg.lightMode != prevLight) {
+      pendingThemeRebuild = true;
+    } else {
+      lv_label_set_text(lblSettingsStatus, "Einstellungen gespeichert.");
+      lv_obj_set_style_text_color(lblSettingsStatus, COL_GREEN, 0);
+    }
+  }, LV_EVENT_CLICKED, nullptr);
+
+  // --- TAB 4: DRAHTLOSES OTA-UPDATE (UEBER FORGEBASE / GITHUB RELEASES) ---
+  lv_obj_t *otaInfoCard = lv_obj_create(tabUpdate);
+  lv_obj_set_size(otaInfoCard, 672, 92);
+  lv_obj_set_pos(otaInfoCard, 10, 8);
+  lv_obj_set_style_bg_color(otaInfoCard, COL_CARD_DARK, 0);
+  lv_obj_set_style_border_color(otaInfoCard, COL_BORDER, 0);
+  lv_obj_set_style_border_width(otaInfoCard, 1, 0);
+  lv_obj_set_style_radius(otaInfoCard, 12, 0);
+  lv_obj_set_style_pad_all(otaInfoCard, 12, 0);
+  lv_obj_clear_flag(otaInfoCard, LV_OBJ_FLAG_SCROLLABLE);
+
+  lblOtaCurrent = lv_label_create(otaInfoCard);
+  lv_label_set_text(lblOtaCurrent, "Installierte Firmware:  v" TERMINAL_FW_VERSION);
+  lv_obj_set_style_text_font(lblOtaCurrent, &fb_font_de_16, 0);
+  lv_obj_set_style_text_color(lblOtaCurrent, COL_TEXT, 0);
+  lv_obj_set_pos(lblOtaCurrent, 4, 2);
+
+  lblOtaLatest = lv_label_create(otaInfoCard);
+  lv_label_set_text(lblOtaLatest, "Neuestes GitHub-Release:  –");
+  lv_obj_set_style_text_font(lblOtaLatest, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lblOtaLatest, COL_MUTED, 0);
+  lv_obj_set_pos(lblOtaLatest, 4, 32);
+
+  lblOtaStatus = lv_label_create(otaInfoCard);
+  lv_label_set_text(lblOtaStatus, "Tippe auf „Nach Update suchen“, um GitHub über ForgeBase zu prüfen.");
+  lv_obj_set_style_text_font(lblOtaStatus, &fb_font_de_12, 0);
+  lv_obj_set_style_text_color(lblOtaStatus, COL_MUTED, 0);
+  lv_obj_set_pos(lblOtaStatus, 4, 54);
+
+  barOtaProgress = lv_bar_create(tabUpdate);
+  lv_obj_set_size(barOtaProgress, 672, 18);
+  lv_obj_set_pos(barOtaProgress, 10, 114);
+  lv_bar_set_range(barOtaProgress, 0, 100);
+  lv_bar_set_value(barOtaProgress, 0, LV_ANIM_OFF);
+  lv_obj_set_style_bg_color(barOtaProgress, COL_BORDER, LV_PART_MAIN);
+  lv_obj_set_style_bg_color(barOtaProgress, COL_BLUE, LV_PART_INDICATOR);
+  lv_obj_set_style_radius(barOtaProgress, 9, LV_PART_MAIN);
+  lv_obj_set_style_radius(barOtaProgress, 9, LV_PART_INDICATOR);
+
+  lv_obj_t *otaNotesBox = lv_obj_create(tabUpdate);
+  lv_obj_set_size(otaNotesBox, 672, 86);
+  lv_obj_set_pos(otaNotesBox, 10, 144);
+  lv_obj_set_style_bg_color(otaNotesBox, COL_CARD_DARK, 0);
+  lv_obj_set_style_border_color(otaNotesBox, COL_BORDER, 0);
+  lv_obj_set_style_border_width(otaNotesBox, 1, 0);
+  lv_obj_set_style_radius(otaNotesBox, 10, 0);
+  lv_obj_set_style_pad_all(otaNotesBox, 10, 0);
+
+  lblOtaNotes = lv_label_create(otaNotesBox);
+  lv_label_set_text(lblOtaNotes, "Updates werden über dein lokales ForgeBase vom GitHub-Release geladen und mit Rollback-Schutz installiert.");
+  lv_label_set_long_mode(lblOtaNotes, LV_LABEL_LONG_WRAP);
+  lv_obj_set_width(lblOtaNotes, 646);
+  lv_obj_set_style_text_font(lblOtaNotes, &fb_font_de_12, 0);
+  lv_obj_set_style_text_color(lblOtaNotes, COL_MUTED, 0);
+
+  btnOtaCheck = lv_btn_create(tabUpdate);
+  lv_obj_set_size(btnOtaCheck, 326, 46);
+  lv_obj_set_pos(btnOtaCheck, 10, 242);
+  lv_obj_set_style_bg_color(btnOtaCheck, COL_BLUE, 0);
+  lv_obj_set_style_radius(btnOtaCheck, 10, 0);
+  lv_obj_t *lOC = lv_label_create(btnOtaCheck);
+  lv_label_set_text(lOC, LV_SYMBOL_REFRESH "  Nach Update suchen");
+  lv_obj_set_style_text_color(lOC, COL_WHITE, 0);
+  lv_obj_center(lOC);
+  lv_obj_add_event_cb(btnOtaCheck, [](lv_event_t *) {
+    enqueueNetJob(NET_JOB_OTA_CHECK, false, "", 0);
+  }, LV_EVENT_CLICKED, nullptr);
+
+  btnOtaInstall = lv_btn_create(tabUpdate);
+  lv_obj_set_size(btnOtaInstall, 326, 46);
+  lv_obj_set_pos(btnOtaInstall, 356, 242);
+  lv_obj_set_style_bg_color(btnOtaInstall, COL_GREEN, 0);
+  lv_obj_set_style_radius(btnOtaInstall, 10, 0);
+  lv_obj_add_state(btnOtaInstall, LV_STATE_DISABLED);
+  lv_obj_t *lOI = lv_label_create(btnOtaInstall);
+  lv_label_set_text(lOI, LV_SYMBOL_DOWNLOAD "  Update installieren");
+  lv_obj_set_style_text_color(lOI, COL_WHITE, 0);
+  lv_obj_center(lOI);
+  lv_obj_add_event_cb(btnOtaInstall, [](lv_event_t *) {
+    enqueueNetJob(NET_JOB_OTA_INSTALL, false);
+  }, LV_EVENT_CLICKED, nullptr);
+
+  buildInputEditorOverlay();
+}
+
+// ============================================================
+// NAVIGATION & UI-SYNC
+// ============================================================
+void openHomeScreen() {
+  activeScreen = SCR_HOME;
+  updateHomeStatusUI();
+  lv_scr_load(scrHome);
+}
+
+void openDevicesScreen() {
+  activeScreen = SCR_DEVICES;
+  lv_scr_load(scrDevices);
+  renderDevicesListUI();
+  lastDevicesAutoRefreshMs = millis();
+  if (cfg.fbToken.length() > 0) {
+    enqueueNetJob(NET_JOB_FETCH_DEVICES, false);
+  }
+}
+
+void openDeviceDetailScreen(int deviceId, const String &initialTitle) {
+  selectedDeviceId = deviceId;
+  activeScreen = SCR_DEVICE_DETAIL;
+  if (lblDetailTitle) lv_label_set_text(lblDetailTitle, initialTitle.c_str());
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+    netState.detail = TerminalDeviceDetail();
+    netState.detailError = "";
+    xSemaphoreGive(netState.mtx);
+  }
+  lv_scr_load(scrDeviceDetail);
+  renderDeviceDetailUI();
+  enqueueNetJob(NET_JOB_FETCH_DEVICE_DETAIL, false, "", deviceId);
+}
+
+void openMaterialsScreen() {
+  activeScreen = SCR_MATERIALS;
+  lv_scr_load(scrMaterials);
+  renderMaterialsListUI();
+  if (cfg.fbToken.length() > 0) {
+    enqueueNetJob(NET_JOB_FETCH_MATERIALS, false, "", materialsLowOnly ? 1 : 0);
+  }
+}
+
+void openMaterialUnitsScreen(int materialId, const String &initialTitle) {
+  selectedMaterialId = materialId;
+  activeScreen = SCR_MATERIAL_UNITS;
+  if (lblMatUnitsTitle) lv_label_set_text(lblMatUnitsTitle, initialTitle.c_str());
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+    netState.materialUnits = TerminalMaterialUnitsView();
+    netState.materialUnitsError = "";
+    xSemaphoreGive(netState.mtx);
+  }
+  lv_scr_load(scrMaterialUnits);
+  renderMaterialUnitsUI();
+  enqueueNetJob(NET_JOB_FETCH_MATERIAL_UNITS, false, "", materialId);
+}
+
+void openUnitDetailScreen(int unitId, const String &initialTitle, ActiveScreenId backTarget) {
+  selectedUnitId = unitId;
+  unitDetailBackTarget = backTarget;
+  activeScreen = SCR_UNIT_DETAIL;
+  closeUnitModal();
+  if (lblUnitDetailTitle) lv_label_set_text(lblUnitDetailTitle, initialTitle.c_str());
+  if (lblUnitActionFeedback) lv_label_set_text(lblUnitActionFeedback, "");
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+    netState.unitDetail = TerminalUnitDetail();
+    netState.unitDetailError = "";
+    xSemaphoreGive(netState.mtx);
+  }
+  lv_scr_load(scrUnitDetail);
+  renderUnitDetailUI();
+  enqueueNetJob(NET_JOB_FETCH_UNIT_DETAIL, false, "", unitId);
+}
+
+void openNfcAssignScreen() {
+  activeScreen = SCR_NFC_ASSIGN;
+  lv_scr_load(scrNfcAssign);
+  renderNfcAssignUI();
+}
+
+void showNfcToast(const String &msg, lv_color_t accentCol, uint32_t durationMs) {
+  if (!nfcToastBox) {
+    nfcToastBox = lv_obj_create(lv_layer_top());
+    lv_obj_set_size(nfcToastBox, LV_SIZE_CONTENT, 44);
+    lv_obj_align(nfcToastBox, LV_ALIGN_BOTTOM_MID, 0, -18);
+    lv_obj_set_style_bg_color(nfcToastBox, lv_color_hex(0x0F172A), 0);
+    lv_obj_set_style_bg_opa(nfcToastBox, LV_OPA_90, 0);
+    lv_obj_set_style_border_width(nfcToastBox, 2, 0);
+    lv_obj_set_style_radius(nfcToastBox, 22, 0);
+    lv_obj_set_style_pad_hor(nfcToastBox, 20, 0);
+    lv_obj_set_style_pad_ver(nfcToastBox, 8, 0);
+    lv_obj_clear_flag(nfcToastBox, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(nfcToastBox, LV_OBJ_FLAG_SCROLLABLE);
+
+    nfcToastLbl = lv_label_create(nfcToastBox);
+    lv_obj_set_style_text_font(nfcToastLbl, &fb_font_de_16, 0);
+    lv_obj_set_style_text_color(nfcToastLbl, COL_WHITE, 0);
+    lv_obj_center(nfcToastLbl);
+  }
+  lv_obj_set_style_border_color(nfcToastBox, accentCol, 0);
+  lv_label_set_text(nfcToastLbl, msg.c_str());
+  lv_obj_clear_flag(nfcToastBox, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_move_foreground(nfcToastBox);
+  nfcToastHideAtMs = millis() + durationMs;
+}
+
+void openNfcScreen() {
+  activeScreen = SCR_NFC;
+  updateNfcUI();
+  lv_scr_load(scrNfc);
+}
+
+void openSettingsScreen(uint16_t tabIndex) {
+  activeScreen = SCR_SETTINGS;
+  syncConfigToSettingsForm();
+  updateOtaUI();
+  if (lblSettingsStatus) lv_label_set_text(lblSettingsStatus, "");
+  if (settingsTabview) lv_tabview_set_act(settingsTabview, tabIndex, LV_ANIM_OFF);
+  lv_scr_load(scrSettings);
+}
+
+void updateNfcUI() {
+  bool ready = false;
+  bool hasTag = false;
+  bool onReader = false;
+  uint32_t scans = 0;
+  uint32_t lastMs = 0;
+  String readerInfo;
+  PN532TagInfo tag;
+
+  if (!nfcState.mtx) return;
+  if (xSemaphoreTake(nfcState.mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
+    ready = nfcState.readerReady;
+    hasTag = nfcState.hasTag;
+    onReader = nfcState.cardOnReader;
+    scans = nfcState.scanCount;
+    lastMs = nfcState.lastScanMs;
+    readerInfo = nfcState.readerInfo;
+    tag = nfcState.lastTag;
+    xSemaphoreGive(nfcState.mtx);
+  }
+
+  if (lblNfcBadge && pillNfc) {
+    if (ready) {
+      lv_label_set_text(lblNfcBadge, LV_SYMBOL_OK " NFC");
+      lv_obj_set_style_bg_color(pillNfc, colPillGreenBg(), 0);
+      lv_obj_set_style_border_color(pillNfc, COL_GREEN, 0);
+      lv_obj_set_style_text_color(lblNfcBadge, COL_GREEN, 0);
+    } else {
+      lv_label_set_text(lblNfcBadge, LV_SYMBOL_WARNING " NFC");
+      lv_obj_set_style_bg_color(pillNfc, colPillRedBg(), 0);
+      lv_obj_set_style_border_color(pillNfc, COL_RED, 0);
+      lv_obj_set_style_text_color(lblNfcBadge, COL_RED, 0);
+    }
+  }
+
+  if (lblTileNfcSub) {
+    lv_label_set_text(lblTileNfcSub, ready ? "PN532 bereit (UART2)" : "PN532 nicht gefunden");
+  }
+
+  if (lblNfcReaderInfo) {
+    lv_label_set_text(lblNfcReaderInfo, readerInfo.c_str());
+    lv_obj_set_style_text_color(lblNfcReaderInfo, ready ? COL_GREEN : COL_AMBER, 0);
+  }
+
+  if (boxNfcTag && lblNfcUid && lblNfcMeta && lblNfcExtra) {
+    if (!hasTag) {
+      lv_obj_set_style_border_color(boxNfcTag, COL_BORDER, 0);
+      lv_obj_set_style_border_width(boxNfcTag, 1, 0);
+      lv_label_set_text(lblNfcUid, ready ? "Bereit - beliebige NFC-Karte anhalten..." : "Warte auf PN532-Reader...");
+      lv_obj_set_style_text_font(lblNfcUid, &fb_font_de_20, 0);
+      lv_obj_set_style_text_color(lblNfcUid, COL_MUTED, 0);
+    } else {
+      bool highlight = onReader || ((millis() - lastMs) < 1800);
+      lv_obj_set_style_border_color(boxNfcTag, highlight ? COL_GREEN : COL_BLUE, 0);
+      lv_obj_set_style_border_width(boxNfcTag, highlight ? 2 : 1, 0);
+      lv_label_set_text(lblNfcUid, ("UID:  " + tag.uidHex).c_str());
+      lv_obj_set_style_text_font(lblNfcUid, &fb_font_de_28, 0);
+      lv_obj_set_style_text_color(lblNfcUid, highlight ? COL_GREEN : COL_TEXT, 0);
+
+      char metaBuf[128];
+      snprintf(metaBuf, sizeof(metaBuf), "%s  |  %u Bytes  |  ATQA %04X  SAK %02X",
+               tag.cardType.c_str(), (unsigned)tag.uidLen, (unsigned)tag.atqa, (unsigned)tag.sak);
+      lv_label_set_text(lblNfcMeta, metaBuf);
+
+      uint32_t ageSec = (millis() - lastMs) / 1000;
+      String extra = "Scan #" + String(scans);
+      extra += onReader ? "  (Karte liegt auf)" : ("  (vor " + String(ageSec) + "s)");
+      extra += tag.ndefText.length() > 0 ? ("  |  NDEF: " + tag.ndefText) : "  |  NDEF: (leer)";
+      lv_label_set_text(lblNfcExtra, extra.c_str());
+    }
+  }
+}
+
+void updateHomeStatusUI() {
+  bool wifiOk = (WiFi.status() == WL_CONNECTED);
+  bool backendOk = false;
+  size_t devCount = 0;
+  size_t onlineCount = 0;
+  size_t printingCount = 0;
+  uint32_t devUpdatedMs = 0;
+  int matTotal = 0;
+  int matLow = 0;
+  uint32_t matUpdatedMs = 0;
+
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
+    backendOk = netState.lastBackendOk;
+    devCount = netState.devices.size();
+    devUpdatedMs = netState.devicesUpdatedMs;
+    matTotal = netState.materialsTotalCount;
+    matLow = netState.materialsLowCount;
+    matUpdatedMs = netState.materialsUpdatedMs;
+    for (const auto &d : netState.devices) {
+      if (d.isOnline) onlineCount++;
+      if (d.liveStatus == "printing") printingCount++;
+    }
+    xSemaphoreGive(netState.mtx);
+  }
+
+  if (lblWifiBadge && pillWifi) {
+    if (wifiOk) {
+      String txt = LV_SYMBOL_WIFI " " + WiFi.localIP().toString();
+      lv_label_set_text(lblWifiBadge, txt.c_str());
+      lv_obj_set_style_bg_color(pillWifi, colPillGreenBg(), 0);
+      lv_obj_set_style_border_color(pillWifi, COL_GREEN, 0);
+      lv_obj_set_style_text_color(lblWifiBadge, COL_GREEN, 0);
+    } else {
+      lv_label_set_text(lblWifiBadge, LV_SYMBOL_WIFI " Getrennt");
+      lv_obj_set_style_bg_color(pillWifi, colPillNeutBg(), 0);
+      lv_obj_set_style_border_color(pillWifi, COL_BORDER, 0);
+      lv_obj_set_style_text_color(lblWifiBadge, COL_MUTED, 0);
+    }
+  }
+
+  if (lblBackendBadge && pillBackend) {
+    if (cfg.fbToken.length() > 0 && backendOk) {
+      lv_label_set_text(lblBackendBadge, LV_SYMBOL_OK " Gekoppelt");
+      lv_obj_set_style_bg_color(pillBackend, colPillGreenBg(), 0);
+      lv_obj_set_style_border_color(pillBackend, COL_GREEN, 0);
+      lv_obj_set_style_text_color(lblBackendBadge, COL_GREEN, 0);
+    } else if (cfg.fbToken.length() > 0) {
+      lv_label_set_text(lblBackendBadge, LV_SYMBOL_HOME " Bereit");
+      lv_obj_set_style_bg_color(pillBackend, colPillBlueBg(), 0);
+      lv_obj_set_style_border_color(pillBackend, COL_BLUE, 0);
+      lv_obj_set_style_text_color(lblBackendBadge, COL_TEXT, 0);
+    } else {
+      lv_label_set_text(lblBackendBadge, LV_SYMBOL_WARNING " Nicht gekoppelt");
+      lv_obj_set_style_bg_color(pillBackend, colPillNeutBg(), 0);
+      lv_obj_set_style_border_color(pillBackend, COL_BORDER, 0);
+      lv_obj_set_style_text_color(lblBackendBadge, COL_AMBER, 0);
+    }
+  }
+
+  if (lblTileDevicesSub) {
+    if (cfg.fbToken.length() == 0) {
+      lv_label_set_text(lblTileDevicesSub, "Zuerst in Einstellungen koppeln");
+    } else if (devUpdatedMs > 0) {
+      String s = String(devCount) + " Geräte  |  " + String(onlineCount) + " online";
+      if (printingCount > 0) s += "  |  " + String(printingCount) + " druckt";
+      lv_label_set_text(lblTileDevicesSub, s.c_str());
+    } else {
+      lv_label_set_text(lblTileDevicesSub, "Geräteliste & Live-Status");
+    }
+  }
+
+  if (lblTileMaterialSub) {
+    if (cfg.fbToken.length() == 0) {
+      lv_label_set_text(lblTileMaterialSub, "Zuerst in Einstellungen koppeln");
+    } else if (matUpdatedMs > 0) {
+      String s = String(matTotal) + " Artikel";
+      if (matLow > 0) s += "  |  " + String(matLow) + " knapp";
+      lv_label_set_text(lblTileMaterialSub, s.c_str());
+    } else {
+      lv_label_set_text(lblTileMaterialSub, "Bestand, Spulen & NFC");
+    }
+  }
+
+  bool otaAvail = false;
+  String otaVer;
+  if (xSemaphoreTake(netState.mtx, 0) == pdTRUE) {
+    otaAvail = netState.otaUpdateAvailable;
+    otaVer = netState.otaLatestVersion;
+    xSemaphoreGive(netState.mtx);
+  }
+  if (lblHomeFooter) {
+    String f = cfg.fbTerminalName.length() > 0 ? cfg.fbTerminalName : "ForgeBase Terminal";
+    f += "  |  FW v" TERMINAL_FW_VERSION "  |  " + buildForgeBaseUrl(cfg);
+    if (otaAvail && otaVer.length() > 0) {
+      f += "  |  Update v" + otaVer + "!";
+    }
+    lv_label_set_text(lblHomeFooter, f.c_str());
+  }
+
+  updateNfcUI();
+
+  if (pillBackend && pillWifi && pillNfc) {
+    lv_obj_update_layout(pillBackend);
+    lv_obj_update_layout(pillWifi);
+    lv_obj_update_layout(pillNfc);
+    lv_obj_align(pillBackend, LV_ALIGN_RIGHT_MID, 0, 0);
+    lv_obj_align_to(pillWifi, pillBackend, LV_ALIGN_OUT_LEFT_MID, -10, 0);
+    lv_obj_align_to(pillNfc, pillWifi, LV_ALIGN_OUT_LEFT_MID, -10, 0);
+  }
+}
+
+static void applyLvglTheme() {
+  lv_disp_t *disp = lv_disp_get_default();
+  if (!disp) return;
+  lv_theme_t *th = lv_theme_default_init(disp, COL_BLUE, COL_GREEN, !cfg.lightMode, &fb_font_de_16);
+  lv_disp_set_theme(disp, th);
+}
+
+static void updateOtaUI() {
+  bool busy = false;
+  bool avail = false;
+  int pct = 0;
+  String latest, notes, stText;
+  StatusTone stTone = TONE_MUTED;
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
+    busy = netState.otaBusy;
+    avail = netState.otaUpdateAvailable;
+    pct = netState.otaProgressPct;
+    latest = netState.otaLatestVersion;
+    notes = netState.otaReleaseNotes;
+    stText = netState.otaStatusText;
+    stTone = netState.otaTone;
+    xSemaphoreGive(netState.mtx);
+  }
+  if (lblOtaLatest) {
+    String txt = "Neuestes GitHub-Release:  ";
+    txt += latest.length() > 0 ? ("v" + latest) : "–";
+    lv_label_set_text(lblOtaLatest, txt.c_str());
+    lv_obj_set_style_text_color(lblOtaLatest, avail ? COL_GREEN : COL_MUTED, 0);
+  }
+  if (lblOtaStatus) {
+    lv_label_set_text(lblOtaStatus, stText.c_str());
+    lv_obj_set_style_text_color(lblOtaStatus, toneToColor(stTone), 0);
+  }
+  if (barOtaProgress) {
+    lv_bar_set_value(barOtaProgress, pct, LV_ANIM_OFF);
+  }
+  if (lblOtaNotes && notes.length() > 0) {
+    lv_label_set_text(lblOtaNotes, notes.c_str());
+  }
+  if (btnOtaCheck) {
+    if (busy) lv_obj_add_state(btnOtaCheck, LV_STATE_DISABLED);
+    else lv_obj_clear_state(btnOtaCheck, LV_STATE_DISABLED);
+  }
+  if (btnOtaInstall) {
+    if (!busy && avail) lv_obj_clear_state(btnOtaInstall, LV_STATE_DISABLED);
+    else lv_obj_add_state(btnOtaInstall, LV_STATE_DISABLED);
+  }
+}
+
+static void initDimmerOverlay() {
+  g_dimLevel = pctToDimLevel(cfg.brightnessPct);
+  g_rotate180 = cfg.rotate180;
+}
+
+static void rebuildAllScreensForTheme() {
+  lv_obj_t *oldHome     = scrHome;
+  lv_obj_t *oldDevices  = scrDevices;
+  lv_obj_t *oldDetail   = scrDeviceDetail;
+  lv_obj_t *oldMats     = scrMaterials;
+  lv_obj_t *oldMatUnits = scrMaterialUnits;
+  lv_obj_t *oldUnitDet  = scrUnitDetail;
+  lv_obj_t *oldNfcAss   = scrNfcAssign;
+  lv_obj_t *oldNfc      = scrNfc;
+  lv_obj_t *oldSettings = scrSettings;
+
+  wifiScanModal = nullptr;
+  editorOverlay = nullptr;
+  unitModalOverlay = nullptr;
+
+  applyLvglTheme();
+
+  buildHomeScreen();
+  buildDevicesScreen();
+  buildDeviceDetailScreen();
+  buildMaterialsScreen();
+  buildMaterialUnitsScreen();
+  buildUnitDetailScreen();
+  buildNfcAssignScreen();
+  buildNfcScreen();
+  buildSettingsScreen();
+
+  openSettingsScreen(2);
+  if (lblSettingsStatus) {
+    lv_label_set_text(lblSettingsStatus, cfg.lightMode ? "Hell-Modus aktiviert." : "Dunkel-Modus aktiviert.");
+    lv_obj_set_style_text_color(lblSettingsStatus, COL_GREEN, 0);
+  }
+  updateHomeStatusUI();
+  applyBrightnessOverlay(cfg.brightnessPct);
+
+  if (oldHome)     lv_obj_del(oldHome);
+  if (oldDevices)  lv_obj_del(oldDevices);
+  if (oldDetail)   lv_obj_del(oldDetail);
+  if (oldMats)     lv_obj_del(oldMats);
+  if (oldMatUnits) lv_obj_del(oldMatUnits);
+  if (oldUnitDet)  lv_obj_del(oldUnitDet);
+  if (oldNfcAss)   lv_obj_del(oldNfcAss);
+  if (oldNfc)      lv_obj_del(oldNfc);
+  if (oldSettings) lv_obj_del(oldSettings);
+}
+
+// ============================================================
+// SETUP & LOOP
+// ============================================================
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+  Serial.println("\n[ForgeBase Terminal] Starte v" TERMINAL_FW_VERSION "...");
+
+  netState.mtx = xSemaphoreCreateMutex();
+  nfcState.mtx = xSemaphoreCreateMutex();
+  loadConfig();
+
+  // 1. Waveshare ESP32-S3-Touch-LCD-7 initialisieren
+  panel = new ESP_Panel();
+  panel->init();
+  panel->begin();
+  setBacklight(true);
+
+  // 2. LVGL initialisieren (grosser schneller Draw-Buffer im internen SRAM -> halbiert Flush-Aufrufe!)
+  lv_init();
+  size_t bufPixels = SCREEN_W * 40;
+  buf1 = (lv_color_t *)heap_caps_malloc(bufPixels * sizeof(lv_color_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  buf2 = (lv_color_t *)heap_caps_malloc(bufPixels * sizeof(lv_color_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!buf1 || !buf2) {
+    if (buf1) { free(buf1); buf1 = nullptr; }
+    if (buf2) { free(buf2); buf2 = nullptr; }
+    bufPixels = SCREEN_W * 24;
+    buf1 = (lv_color_t *)heap_caps_malloc(bufPixels * sizeof(lv_color_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    buf2 = (lv_color_t *)heap_caps_malloc(bufPixels * sizeof(lv_color_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  }
+  if (!buf1 || !buf2) {
+    if (buf1) { free(buf1); buf1 = nullptr; }
+    if (buf2) { free(buf2); buf2 = nullptr; }
+    bufPixels = SCREEN_W * 80;
+    buf1 = (lv_color_t *)heap_caps_malloc(bufPixels * sizeof(lv_color_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    buf2 = (lv_color_t *)heap_caps_malloc(bufPixels * sizeof(lv_color_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  }
+  lv_disp_draw_buf_init(&draw_buf, buf1, buf2, bufPixels);
+
+  static lv_disp_drv_t disp_drv;
+  lv_disp_drv_init(&disp_drv);
+  disp_drv.hor_res = SCREEN_W;
+  disp_drv.ver_res = SCREEN_H;
+  disp_drv.flush_cb = my_disp_flush;
+  disp_drv.draw_buf = &draw_buf;
+  lv_disp_drv_register(&disp_drv);
+
+  static lv_indev_drv_t indev_drv;
+  lv_indev_drv_init(&indev_drv);
+  indev_drv.type = LV_INDEV_TYPE_POINTER;
+  indev_drv.read_cb = my_touchpad_read;
+  lv_indev_drv_register(&indev_drv);
+
+  // 3. Theme, Dimmer-Overlay & alle Screens aufbauen
+  applyLvglTheme();
+  initDimmerOverlay();
+
+  buildHomeScreen();
+  buildDevicesScreen();
+  buildDeviceDetailScreen();
+  buildMaterialsScreen();
+  buildMaterialUnitsScreen();
+  buildUnitDetailScreen();
+  buildNfcAssignScreen();
+  buildNfcScreen();
+  buildSettingsScreen();
+
+  openHomeScreen();
+  lastActivityMs = millis();
+
+  // Nach sauberem Start OTA-Slot als gueltig markieren (verhindert automatischen Rollback)
+  esp_ota_mark_app_valid_cancel_rollback();
+
+  // 4. Hintergrund-Worker auf Core 0 starten
+  xTaskCreatePinnedToCore(netWorkerTask, "fb_net_worker", 10240, nullptr, 1, nullptr, 0);
+  xTaskCreatePinnedToCore(nfcWorkerTask, "fb_nfc_worker", 4096, nullptr, 1, nullptr, 0);
+
+  if (cfg.wifiSsid.length() > 0) {
+    enqueueNetJob(NET_JOB_SILENT_RECONNECT, false);
+  }
+}
+
+void loop() {
+  lv_timer_handler();
+
+  if (pendingThemeRebuild) {
+    pendingThemeRebuild = false;
+    rebuildAllScreensForTheme();
+  }
+
+  // Rueckmeldungen vom Core-0 Netzwerk-Worker verarbeiten
+  bool needHomeRefresh = false;
+  bool openScanPopup = false;
+  bool didPair = false;
+  bool needDevicesRender = false;
+  bool needDetailRender = false;
+  bool needMaterialsRender = false;
+  bool needMatUnitsRender = false;
+  bool needUnitDetailRender = false;
+  bool didNfcLookup = false;
+  bool nfcLookupFound = false;
+  bool didUnitAction = false;
+  bool unitActionOk = false;
+  bool unitActionDeleted = false;
+  String unitActionMsg;
+  bool needOtaRefresh = false;
+  bool hasSettingsUpdate = false;
+  String settingsMsg;
+  StatusTone settingsTone = TONE_MUTED;
+  String pairedToken, pairedName;
+  std::vector<String> scanSsids, scanLabels;
+
+  if (xSemaphoreTake(netState.mtx, 0) == pdTRUE) {
+    if (netState.dirty) {
+      netState.dirty = false;
+      needHomeRefresh = true;
+      if (netState.updateSettingsLabel) {
+        settingsMsg = netState.settingsStatus;
+        settingsTone = netState.settingsTone;
+        hasSettingsUpdate = true;
+      }
+      if (netState.scanReady) {
+        netState.scanReady = false;
+        openScanPopup = true;
+        scanSsids = netState.scannedSsids;
+        scanLabels = netState.scannedLabels;
+      }
+      if (netState.pairCompleted) {
+        netState.pairCompleted = false;
+        didPair = true;
+        pairedToken = netState.pairedTokenResult;
+        pairedName = netState.pairedNameResult;
+      }
+      if (netState.devicesReady) {
+        netState.devicesReady = false;
+        needDevicesRender = true;
+      }
+      if (netState.deviceDetailReady) {
+        netState.deviceDetailReady = false;
+        needDetailRender = true;
+      }
+      if (netState.materialsReady) {
+        netState.materialsReady = false;
+        needMaterialsRender = true;
+      }
+      if (netState.materialUnitsReady) {
+        netState.materialUnitsReady = false;
+        needMatUnitsRender = true;
+      }
+      if (netState.unitDetailReady) {
+        netState.unitDetailReady = false;
+        needUnitDetailRender = true;
+      }
+      if (netState.nfcLookupReady) {
+        netState.nfcLookupReady = false;
+        didNfcLookup = true;
+        nfcLookupFound = netState.nfcLookupFound;
+      }
+      if (netState.unitActionReady) {
+        netState.unitActionReady = false;
+        didUnitAction = true;
+        unitActionOk = netState.unitActionOk;
+        unitActionDeleted = netState.unitActionDeleted;
+        unitActionMsg = netState.unitActionMessage;
+      }
+      if (netState.otaDirty) {
+        netState.otaDirty = false;
+        needOtaRefresh = true;
+      }
+    }
+    xSemaphoreGive(netState.mtx);
+  }
+
+  if (didPair) {
+    cfg.fbToken = pairedToken;
+    cfg.fbTerminalName = pairedName;
+    saveConfig();
+    if (taPairCode) lv_textarea_set_text(taPairCode, "");
+    refreshPairInfoLabel();
+  }
+  if (hasSettingsUpdate && lblSettingsStatus) {
+    lv_label_set_text(lblSettingsStatus, settingsMsg.c_str());
+    lv_obj_set_style_text_color(lblSettingsStatus, toneToColor(settingsTone), 0);
+  }
+  if (openScanPopup) {
+    showWifiScanResultsModal(scanSsids, scanLabels);
+  }
+  if (needDevicesRender && activeScreen == SCR_DEVICES) {
+    renderDevicesListUI();
+  }
+  if (needDetailRender && activeScreen == SCR_DEVICE_DETAIL) {
+    renderDeviceDetailUI();
+  }
+  if (needMaterialsRender && activeScreen == SCR_MATERIALS) {
+    renderMaterialsListUI();
+  }
+  if (needMatUnitsRender && activeScreen == SCR_MATERIAL_UNITS) {
+    renderMaterialUnitsUI();
+  }
+  if (needUnitDetailRender && activeScreen == SCR_UNIT_DETAIL) {
+    renderUnitDetailUI();
+  }
+  if (didNfcLookup) {
+    if (nfcLookupFound) {
+      // Bekannter NFC-Tag -> direkt in die Spulen-Detailansicht springen!
+      closeUnitModal();
+      unitDetailBackTarget = (activeScreen == SCR_MATERIALS || activeScreen == SCR_MATERIAL_UNITS) ? activeScreen : SCR_HOME;
+      activeScreen = SCR_UNIT_DETAIL;
+      lv_scr_load(scrUnitDetail);
+      renderUnitDetailUI();
+      showNfcToast(LV_SYMBOL_OK "  NFC-Spule erkannt", COL_GREEN, 2000);
+    } else {
+      // Unbekannter Tag -> direkt Zuweisungs-Screen oeffnen!
+      openNfcAssignScreen();
+      showNfcToast("Freier NFC-Tag erkannt", COL_AMBER, 2200);
+    }
+  }
+  if (didUnitAction) {
+    if (unitActionOk && unitActionDeleted) {
+      // Spule als leer markiert & geloescht -> zurueck zur Materialliste + Toast!
+      showNfcToast(LV_SYMBOL_OK "  " + unitActionMsg, COL_GREEN, 3000);
+      openMaterialsScreen();
+    } else if (unitActionOk) {
+      // Falls wir aus dem NFC-Assign-Screen kamen, direkt in die frisch verknuepfte Spule springen!
+      if (activeScreen == SCR_NFC_ASSIGN) {
+        activeScreen = SCR_UNIT_DETAIL;
+        lv_scr_load(scrUnitDetail);
+      }
+      if (activeScreen == SCR_UNIT_DETAIL) {
+        renderUnitDetailUI();
+        if (lblUnitActionFeedback) {
+          lv_label_set_text(lblUnitActionFeedback, unitActionMsg.c_str());
+          lv_obj_set_style_text_color(lblUnitActionFeedback, COL_GREEN, 0);
+        }
+      }
+      showNfcToast(LV_SYMBOL_OK "  " + unitActionMsg, COL_GREEN, 2400);
+    } else {
+      if (lblUnitActionFeedback && activeScreen == SCR_UNIT_DETAIL) {
+        lv_label_set_text(lblUnitActionFeedback, unitActionMsg.c_str());
+        lv_obj_set_style_text_color(lblUnitActionFeedback, COL_RED, 0);
+      }
+      showNfcToast(LV_SYMBOL_WARNING "  " + unitActionMsg, COL_RED, 3200);
+    }
+  }
+  if (needHomeRefresh) {
+    updateHomeStatusUI();
+  }
+  if (needOtaRefresh) {
+    updateOtaUI();
+  }
+
+  // NFC-Updates uebernehmen & Hintergrund-NFC-Jump ausloesen!
+  bool nfcDirty = false;
+  uint32_t curScanCount = 0;
+  String scannedUid;
+  if (nfcState.mtx && xSemaphoreTake(nfcState.mtx, 0) == pdTRUE) {
+    if (nfcState.dirty) {
+      nfcState.dirty = false;
+      nfcDirty = true;
+    }
+    curScanCount = nfcState.scanCount;
+    if (nfcState.hasTag) scannedUid = nfcState.lastTag.uidHex;
+    xSemaphoreGive(nfcState.mtx);
+  }
+  if (nfcDirty) {
+    lastActivityMs = millis();
+    updateNfcUI();
+  }
+  // Hintergrund-NFC-Lauschen: ueberall ausser in Einstellungen & NFC-Diagnose direkt ans Material springen!
+  if (curScanCount != lastHandledNfcScanCount) {
+    lastHandledNfcScanCount = curScanCount;
+    if (activeScreen != SCR_SETTINGS && activeScreen != SCR_NFC &&
+        cfg.fbToken.length() > 0 && scannedUid.length() > 0) {
+      showNfcToast(LV_SYMBOL_WIFI "  NFC erkannt - lade Material...", COL_BLUE, 4000);
+      enqueueNetJob(NET_JOB_NFC_LOOKUP, false, scannedUid);
+    }
+  }
+
+  // NFC-Toast nach Ablauf ausblenden
+  if (nfcToastBox && !lv_obj_has_flag(nfcToastBox, LV_OBJ_FLAG_HIDDEN) && millis() >= nfcToastHideAtMs) {
+    lv_obj_add_flag(nfcToastBox, LV_OBJ_FLAG_HIDDEN);
+  }
+
+  // Auto-Refresh für Geräteliste (nur wenn Geräteliste offen & Display wach!)
+  if (!screenIsSleeping && activeScreen == SCR_DEVICES && cfg.autoRefreshSec > 0 && cfg.fbToken.length() > 0) {
+    if ((millis() - lastDevicesAutoRefreshMs) >= (uint32_t)cfg.autoRefreshSec * 1000UL) {
+      lastDevicesAutoRefreshMs = millis();
+      enqueueNetJob(NET_JOB_FETCH_DEVICES, false);
+    }
+  }
+
+  // Alle 2 Sekunden Status-Pills aktualisieren
+  static uint32_t lastUiRefresh = 0;
+  if (!screenIsSleeping && (millis() - lastUiRefresh) >= 2000) {
+    lastUiRefresh = millis();
+    if (activeScreen == SCR_HOME) updateHomeStatusUI();
+    else if (activeScreen == SCR_NFC) updateNfcUI();
+  }
+
+  // Automatisches Display-Standby
+  if (!screenIsSleeping && cfg.screenOffSec > 0) {
+    if ((millis() - lastActivityMs) >= (uint32_t)cfg.screenOffSec * 1000UL) {
+      enterScreenSleep();
+    }
+  }
+
+  delay(screenIsSleeping ? 40 : 1);
+}

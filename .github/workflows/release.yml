@@ -1,0 +1,88 @@
+name: Build & Publish Firmware Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release-Tag (z. B. v0.5.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v4
+
+      - name: Python & PlatformIO einrichten
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: PlatformIO installieren
+        run: pip install -U platformio esptool
+
+      - name: Firmware kompilieren (Waveshare ESP32-S3-Touch-LCD-7)
+        run: pio run -e waveshare-esp32s3-touch-lcd-7
+
+      - name: OTA-Binary, Full-Image & Manifest erzeugen
+        id: pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          BUILD_DIR=".pio/build/waveshare-esp32s3-touch-lcd-7"
+          OUT_DIR="release_assets"
+          mkdir -p "$OUT_DIR"
+
+          cp "$BUILD_DIR/firmware.bin" "$OUT_DIR/forgebase-terminal-ota.bin"
+
+          BOOT_APP0=$(find "$HOME/.platformio/packages/framework-arduinoespressif32" -name "boot_app0.bin" | head -n 1)
+          esptool.py --chip esp32s3 merge_bin \
+            -o "$OUT_DIR/forgebase-terminal-full.bin" \
+            --flash_mode qio \
+            --flash_freq 80m \
+            --flash_size 16MB \
+            0x0 "$BUILD_DIR/bootloader.bin" \
+            0x8000 "$BUILD_DIR/partitions.bin" \
+            0xe000 "$BOOT_APP0" \
+            0x10000 "$BUILD_DIR/firmware.bin"
+
+          OTA_SHA=$(sha256sum "$OUT_DIR/forgebase-terminal-ota.bin" | awk '{print $1}')
+          OTA_SIZE=$(stat -c%s "$OUT_DIR/forgebase-terminal-ota.bin")
+          FULL_SHA=$(sha256sum "$OUT_DIR/forgebase-terminal-full.bin" | awk '{print $1}')
+
+          cat > "$OUT_DIR/manifest.json" <<EOF
+          {
+            "version": "$VERSION",
+            "tag": "$TAG",
+            "board": "waveshare-esp32s3-touch-lcd-7",
+            "ota_file": "forgebase-terminal-ota.bin",
+            "ota_size": $OTA_SIZE,
+            "ota_sha256": "$OTA_SHA",
+            "full_file": "forgebase-terminal-full.bin",
+            "full_sha256": "$FULL_SHA"
+          }
+          EOF
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: GitHub Release veröffentlichen
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.pack.outputs.tag }}
+          name: "ForgeBase Terminal ${{ steps.pack.outputs.tag }}"
+          generate_release_notes: true
+          files: |
+            release_assets/forgebase-terminal-ota.bin
+            release_assets/forgebase-terminal-full.bin
+            release_assets/manifest.json
