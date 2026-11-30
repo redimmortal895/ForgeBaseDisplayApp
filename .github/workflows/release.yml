@@ -27,7 +27,7 @@ jobs:
           python-version: "3.11"
 
       - name: PlatformIO installieren
-        run: pip install -U platformio esptool
+        run: pip install -U platformio "esptool<5"
 
       - name: Firmware kompilieren (Waveshare ESP32-S3-Touch-LCD-7)
         run: pio run -e waveshare-esp32s3-touch-lcd-7
@@ -45,8 +45,8 @@ jobs:
 
           cp "$BUILD_DIR/firmware.bin" "$OUT_DIR/forgebase-terminal-ota.bin"
 
-          BOOT_APP0=$(find "$HOME/.platformio/packages/framework-arduinoespressif32" -name "boot_app0.bin" | head -n 1)
-          esptool.py --chip esp32s3 merge_bin \
+          BOOT_APP0=$(find "$HOME/.platformio/packages" -name "boot_app0.bin" | head -n 1)
+          python -m esptool --chip esp32s3 merge_bin \
             -o "$OUT_DIR/forgebase-terminal-full.bin" \
             --flash_mode qio \
             --flash_freq 80m \
