@@ -18,6 +18,7 @@
 #include <Preferences.h>
 #include <Update.h>
 #include <esp_ota_ops.h>
+#include <esp_lcd_panel_rgb.h>
 #include <esp_wifi.h>
 #include <ESP_Panel_Library.h>
 #include <lvgl.h>
@@ -25,7 +26,7 @@
 #include "fb_fonts_de.h"
 #include "pn532_uart.h"
 
-#define TERMINAL_FW_VERSION "0.5.0"
+#define TERMINAL_FW_VERSION "0.5.2"
 
 // ============================================================
 // PERSISTENTE EINSTELLUNGEN (NVS / Preferences)
@@ -601,22 +602,32 @@ void loadConfig() {
   prefs.end();
 }
 
+static void resyncRgbDisplay() {
+  if (panel && panel->getLcd() && panel->getLcd()->getHandle()) {
+    esp_lcd_rgb_panel_restart(panel->getLcd()->getHandle());
+  }
+}
+
 void saveConfig() {
+  bool changed = false;
   prefs.begin("forgebase", false);
-  if (prefs.getString("wifi_ssid", "") != cfg.wifiSsid)           prefs.putString("wifi_ssid", cfg.wifiSsid);
-  if (prefs.getString("wifi_pass", "") != cfg.wifiPass)           prefs.putString("wifi_pass", cfg.wifiPass);
-  if (prefs.getBool("wifi_hidden", false) != cfg.wifiHidden)      prefs.putBool("wifi_hidden", cfg.wifiHidden);
-  if (prefs.getString("fb_host", "") != cfg.fbHost)               prefs.putString("fb_host", cfg.fbHost);
-  if (prefs.getUShort("fb_port", 0) != cfg.fbPort)                prefs.putUShort("fb_port", cfg.fbPort);
-  if (prefs.getString("fb_token", "") != cfg.fbToken)             prefs.putString("fb_token", cfg.fbToken);
-  if (prefs.getString("fb_tname", "") != cfg.fbTerminalName)      prefs.putString("fb_tname", cfg.fbTerminalName);
-  if (prefs.getUShort("sleep_sec", 999) != cfg.screenOffSec)      prefs.putUShort("sleep_sec", cfg.screenOffSec);
-  if (prefs.getUChar("wifi_pm", 99) != cfg.wifiPowerMode)         prefs.putUChar("wifi_pm", cfg.wifiPowerMode);
-  if (prefs.getUShort("auto_ref", 999) != cfg.autoRefreshSec)     prefs.putUShort("auto_ref", cfg.autoRefreshSec);
-  if (prefs.getBool("light_mode", false) != cfg.lightMode)        prefs.putBool("light_mode", cfg.lightMode);
-  if (prefs.getUChar("bright_pct", 255) != cfg.brightnessPct)     prefs.putUChar("bright_pct", cfg.brightnessPct);
-  if (prefs.getBool("rot_180", false) != cfg.rotate180)           prefs.putBool("rot_180", cfg.rotate180);
+  if (prefs.getString("wifi_ssid", "") != cfg.wifiSsid)           { prefs.putString("wifi_ssid", cfg.wifiSsid); changed = true; }
+  if (prefs.getString("wifi_pass", "") != cfg.wifiPass)           { prefs.putString("wifi_pass", cfg.wifiPass); changed = true; }
+  if (prefs.getBool("wifi_hidden", false) != cfg.wifiHidden)      { prefs.putBool("wifi_hidden", cfg.wifiHidden); changed = true; }
+  if (prefs.getString("fb_host", "") != cfg.fbHost)               { prefs.putString("fb_host", cfg.fbHost); changed = true; }
+  if (prefs.getUShort("fb_port", 0) != cfg.fbPort)                { prefs.putUShort("fb_port", cfg.fbPort); changed = true; }
+  if (prefs.getString("fb_token", "") != cfg.fbToken)             { prefs.putString("fb_token", cfg.fbToken); changed = true; }
+  if (prefs.getString("fb_tname", "") != cfg.fbTerminalName)      { prefs.putString("fb_tname", cfg.fbTerminalName); changed = true; }
+  if (prefs.getUShort("sleep_sec", 999) != cfg.screenOffSec)      { prefs.putUShort("sleep_sec", cfg.screenOffSec); changed = true; }
+  if (prefs.getUChar("wifi_pm", 99) != cfg.wifiPowerMode)         { prefs.putUChar("wifi_pm", cfg.wifiPowerMode); changed = true; }
+  if (prefs.getUShort("auto_ref", 999) != cfg.autoRefreshSec)     { prefs.putUShort("auto_ref", cfg.autoRefreshSec); changed = true; }
+  if (prefs.getBool("light_mode", false) != cfg.lightMode)        { prefs.putBool("light_mode", cfg.lightMode); changed = true; }
+  if (prefs.getUChar("bright_pct", 255) != cfg.brightnessPct)     { prefs.putUChar("bright_pct", cfg.brightnessPct); changed = true; }
+  if (prefs.getBool("rot_180", false) != cfg.rotate180)           { prefs.putBool("rot_180", cfg.rotate180); changed = true; }
   prefs.end();
+  if (changed) {
+    resyncRgbDisplay();
+  }
 }
 
 static void applyRotation180(bool rot) {
@@ -689,6 +700,7 @@ void wakeScreen() {
   lastActivityMs = millis();
   if (screenIsSleeping) {
     screenIsSleeping = false;
+    resyncRgbDisplay();
     setBacklight(true);
     if (WiFi.getMode() != WIFI_OFF) {
       WiFi.setSleep(false);
@@ -1898,12 +1910,19 @@ static void workerOtaInstall(const TerminalConfig &c) {
     return;
   }
 
+  // Kurzer Hinweis, danach Backlight waehrend Flash-Schreibvorgaengen aus (kein RGB-Flackern!)
+  workerSetOtaStatus("Flashe Update – Display schaltet kurz ab & startet neu...", TONE_MUTED, 5, true);
+  vTaskDelay(pdMS_TO_TICKS(700));
+  setBacklight(false);
+
   WiFiClient *stream = http.getStreamPtr();
   uint8_t *chunkBuf = (uint8_t *)malloc(4096);
   if (!chunkBuf) {
     Update.abort();
     http.end();
     client.stop();
+    setBacklight(true);
+    resyncRgbDisplay();
     workerSetOtaStatus("Zu wenig Speicher für Download-Puffer.", TONE_RED, 0, false);
     return;
   }
@@ -1928,18 +1947,22 @@ static void workerOtaInstall(const TerminalConfig &c) {
           Update.abort();
           http.end();
           client.stop();
+          setBacklight(true);
+          resyncRgbDisplay();
           workerSetOtaStatus("Flash-Schreibfehler: " + err, TONE_RED, 0, false);
           return;
         }
         written += w;
         int pct = (int)((written * 100ULL) / (size_t)totalLen);
-        if (pct >= lastReportedPct + 2 || pct == 100) {
+        if (pct >= lastReportedPct + 5 || pct == 100) {
           lastReportedPct = pct;
           workerSetOtaStatus(
             "Installiere Update... " + String(pct) + " % (" + String(written / 1024) + " / " + String(totalLen / 1024) + " KB)",
             TONE_MUTED, pct, true
           );
         }
+        // Nach jedem 4-KB-Block kurz abgeben -> fuettert Core-0 Task-Watchdog zuverlaessig!
+        vTaskDelay(1);
       }
     } else {
       if (!client.connected() && !stream->available()) {
@@ -1958,18 +1981,22 @@ static void workerOtaInstall(const TerminalConfig &c) {
 
   if (written != (size_t)totalLen) {
     Update.abort();
+    setBacklight(true);
+    resyncRgbDisplay();
     workerSetOtaStatus("Download abgebrochen (" + String(written / 1024) + " / " + String(totalLen / 1024) + " KB).", TONE_RED, 0, false);
     return;
   }
 
   if (!Update.end(true) || !Update.isFinished()) {
     String err = String(Update.errorString());
+    setBacklight(true);
+    resyncRgbDisplay();
     workerSetOtaStatus("OTA-Abschluss fehlgeschlagen: " + err, TONE_RED, 0, false);
     return;
   }
 
   workerSetOtaStatus("Update erfolgreich installiert! Starte neu...", TONE_GREEN, 100, true);
-  vTaskDelay(pdMS_TO_TICKS(1400));
+  vTaskDelay(pdMS_TO_TICKS(500));
   ESP.restart();
 }
 
@@ -2156,7 +2183,7 @@ static void nfcWorkerTask(void *pvParameters) {
       continue;
     }
 
-    if (!pn532.isReady() || screenIsSleeping) {
+    if (!pn532.isReady() || screenIsSleeping || netState.otaBusy) {
       vTaskDelay(pdMS_TO_TICKS(250));
       continue;
     }
@@ -5249,28 +5276,35 @@ void setup() {
   nfcState.mtx = xSemaphoreCreateMutex();
   loadConfig();
 
-  // 1. Waveshare ESP32-S3-Touch-LCD-7 initialisieren
+  // 1. Waveshare ESP32-S3-Touch-LCD-7 initialisieren (Anti-Drift: 12 MHz PCLK + 16-Zeilen SRAM-Bounce-Buffer)
   panel = new ESP_Panel();
   panel->init();
+  if (panel->getLcd() && panel->getLcd()->getBus() &&
+      panel->getLcd()->getBus()->getType() == ESP_PANEL_BUS_TYPE_RGB) {
+    auto *rgbBus = static_cast<ESP_PanelBus_RGB *>(panel->getLcd()->getBus());
+    rgbBus->configRgbTimingFreqHz(12 * 1000 * 1000);
+    rgbBus->configRgbBounceBufferSize(SCREEN_W * 16);
+  }
   panel->begin();
+  resyncRgbDisplay();
   setBacklight(true);
 
-  // 2. LVGL initialisieren (grosser schneller Draw-Buffer im internen SRAM -> halbiert Flush-Aufrufe!)
+  // 2. LVGL initialisieren (Widgets liegen im 8 MB PSRAM -> 64 KB SRAM-Draw-Buffer + viel Headroom fuer WLAN/HTTP/OTA!)
   lv_init();
-  size_t bufPixels = SCREEN_W * 40;
+  size_t bufPixels = SCREEN_W * 20;
   buf1 = (lv_color_t *)heap_caps_malloc(bufPixels * sizeof(lv_color_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   buf2 = (lv_color_t *)heap_caps_malloc(bufPixels * sizeof(lv_color_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   if (!buf1 || !buf2) {
     if (buf1) { free(buf1); buf1 = nullptr; }
     if (buf2) { free(buf2); buf2 = nullptr; }
-    bufPixels = SCREEN_W * 24;
+    bufPixels = SCREEN_W * 12;
     buf1 = (lv_color_t *)heap_caps_malloc(bufPixels * sizeof(lv_color_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     buf2 = (lv_color_t *)heap_caps_malloc(bufPixels * sizeof(lv_color_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   }
   if (!buf1 || !buf2) {
     if (buf1) { free(buf1); buf1 = nullptr; }
     if (buf2) { free(buf2); buf2 = nullptr; }
-    bufPixels = SCREEN_W * 80;
+    bufPixels = SCREEN_W * 40;
     buf1 = (lv_color_t *)heap_caps_malloc(bufPixels * sizeof(lv_color_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     buf2 = (lv_color_t *)heap_caps_malloc(bufPixels * sizeof(lv_color_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   }
@@ -5310,9 +5344,13 @@ void setup() {
   // Nach sauberem Start OTA-Slot als gueltig markieren (verhindert automatischen Rollback)
   esp_ota_mark_app_valid_cancel_rollback();
 
-  // 4. Hintergrund-Worker auf Core 0 starten
-  xTaskCreatePinnedToCore(netWorkerTask, "fb_net_worker", 10240, nullptr, 1, nullptr, 0);
-  xTaskCreatePinnedToCore(nfcWorkerTask, "fb_nfc_worker", 4096, nullptr, 1, nullptr, 0);
+  Serial.printf("[MEM] Interner SRAM frei: %u KB | PSRAM frei: %u KB\n",
+                (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+                (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
+
+  // 4. Hintergrund-Worker auf Core 0 starten (grosszuegige Stacks gegen Overflows)
+  xTaskCreatePinnedToCore(netWorkerTask, "fb_net_worker", 16384, nullptr, 1, nullptr, 0);
+  xTaskCreatePinnedToCore(nfcWorkerTask, "fb_nfc_worker", 6144, nullptr, 1, nullptr, 0);
 
   if (cfg.wifiSsid.length() > 0) {
     enqueueNetJob(NET_JOB_SILENT_RECONNECT, false);
@@ -5525,6 +5563,23 @@ void loop() {
     if ((millis() - lastDevicesAutoRefreshMs) >= (uint32_t)cfg.autoRefreshSec * 1000UL) {
       lastDevicesAutoRefreshMs = millis();
       enqueueNetJob(NET_JOB_FETCH_DEVICES, false);
+    }
+  }
+
+  // Alle 250 ms VSYNC-Resync-Flag setzen (emuliert CONFIG_LCD_RGB_RESTART_IN_VSYNC in Arduino-ESP32):
+  // Verhindert dauerhaften vertikalen/horizontalen RGB-Bildversatz (Wraparound) zu 100 % ohne Flackern!
+  static uint32_t lastLcdResyncMs = 0;
+  if (!screenIsSleeping && (millis() - lastLcdResyncMs) >= 250) {
+    lastLcdResyncMs = millis();
+    resyncRgbDisplay();
+  }
+
+  // Alle 15 Sekunden stilles WLAN-Auto-Heal, falls Verbindung im wachen Zustand abgebrochen ist
+  static uint32_t lastWifiWatchdogMs = 0;
+  if (!screenIsSleeping && cfg.wifiSsid.length() > 0 && WiFi.status() != WL_CONNECTED) {
+    if ((millis() - lastWifiWatchdogMs) >= 15000UL) {
+      lastWifiWatchdogMs = millis();
+      enqueueNetJob(NET_JOB_SILENT_RECONNECT, false);
     }
   }
 

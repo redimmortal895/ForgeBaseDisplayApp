@@ -24,10 +24,10 @@
  *=========================*/
 #define LV_MEM_CUSTOM 1
 #if LV_MEM_CUSTOM == 1
-    #define LV_MEM_CUSTOM_INCLUDE <stdlib.h>
-    #define LV_MEM_CUSTOM_ALLOC   malloc
-    #define LV_MEM_CUSTOM_FREE    free
-    #define LV_MEM_CUSTOM_REALLOC realloc
+    #define LV_MEM_CUSTOM_INCLUDE "lv_mem_psram.h"
+    #define LV_MEM_CUSTOM_ALLOC   fb_lv_malloc
+    #define LV_MEM_CUSTOM_FREE    fb_lv_free
+    #define LV_MEM_CUSTOM_REALLOC fb_lv_realloc
 #endif
 
 #define LV_MEM_BUF_MAX_NUM 16
@@ -37,8 +37,8 @@
 /*====================
    HAL SETTINGS
  *====================*/
-#define LV_DISP_DEF_REFR_PERIOD 12
-#define LV_INDEV_DEF_READ_PERIOD 12
+#define LV_DISP_DEF_REFR_PERIOD 16
+#define LV_INDEV_DEF_READ_PERIOD 16
 #define LV_TICK_CUSTOM 1
 #if LV_TICK_CUSTOM
     #define LV_TICK_CUSTOM_INCLUDE "Arduino.h"
