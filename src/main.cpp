@@ -21,6 +21,7 @@
 #include <esp_ota_ops.h>
 #include <esp_lcd_panel_rgb.h>
 #include <esp_wifi.h>
+#include <mbedtls/sha256.h>
 #include <ESP_Panel_Library.h>
 #include <lvgl.h>
 #include <vector>
@@ -28,7 +29,7 @@
 #include "fb_fonts_de.h"
 #include "pn532_uart.h"
 
-#define TERMINAL_FW_VERSION "0.6.2"
+#define TERMINAL_FW_VERSION "0.6.3"
 
 // ============================================================
 // PERSISTENTE EINSTELLUNGEN (NVS / Preferences)
@@ -617,6 +618,7 @@ static lv_obj_t *otaOverlayPct = nullptr;
 static lv_obj_t *otaOverlayMsg = nullptr;
 static uint8_t g_dimLevel = 12; // 0..12 (12 = 100%, Zero-Lag IRAM RGB565 Dimmer)
 static bool g_rotate180 = false;
+static volatile bool g_otaFlashing = false;
 static bool pendingThemeRebuild = false;
 
 // Vollbild-Eingabe-Editor (QWERTZ)
@@ -2025,7 +2027,8 @@ static void workerOtaCheck(const TerminalConfig &c, bool silent = false) {
 
   int code = -1;
   String body;
-  if (!workerHttpRequest(c, false, buildForgeBaseUrl(c) + "/api/terminal/ota/check", c.fbToken, "", code, body, 12000)) {
+  String checkUrl = buildForgeBaseUrl(c) + "/api/terminal/ota/check" + (silent ? "" : "?refresh=true");
+  if (!workerHttpRequest(c, false, checkUrl, c.fbToken, "", code, body, 15000)) {
     if (!silent) workerSetOtaStatus("Ungültige ForgeBase-Adresse.", TONE_RED, 0, false);
     return;
   }
@@ -2098,101 +2101,186 @@ static void workerOtaInstall(const TerminalConfig &c) {
   WiFi.setSleep(false);
   esp_wifi_set_ps(WIFI_PS_NONE);
 
-  WiFiClient client;
-  client.setNoDelay(true);
-  HTTPClient http;
-  http.useHTTP10(true);
-  http.setReuse(false);
-  http.setConnectTimeout(10000);
-  http.setTimeout(30000);
-
+  // =========================================================================
+  // PHASE 1 (5% -> 75%): Komplette Firmware mit automatischem Range-Resume
+  // und bis zu 8 Versuchen in den 8 MB OPI-PSRAM laden!
+  // Keine Flash-Schreibvorgaenge waehrend des Downloads -> 0 % Display-Flackern,
+  // immun gegen kurze WLAN-Aussetzer & anschliessende SHA-256-Pruefung.
+  // =========================================================================
   String url = buildForgeBaseUrl(c) + "/api/terminal/ota/download";
-  if (!http.begin(client, url)) {
-    workerSetOtaStatus("Ungültige Download-URL.", TONE_RED, 0, false, 0);
-    return;
-  }
-  http.addHeader("X-Terminal-Token", c.fbToken);
-  http.addHeader("X-Terminal-Firmware", TERMINAL_FW_VERSION);
-
-  workerSetOtaStatus("Fordere Firmware-Datei von ForgeBase an...", TONE_MUTED, 4, true, 1);
-  int code = http.GET();
-  if (code != 200) {
-    http.end();
-    client.stop();
-    workerSetOtaStatus(
-      code < 0 ? workerDescribeHttpError(code) : ("Download fehlgeschlagen (HTTP " + String(code) + ")"),
-      TONE_RED, 0, false, 0
-    );
-    return;
-  }
-
-  int totalLen = http.getSize();
-  if (totalLen <= 65536 || totalLen > (4 * 1024 * 1024)) {
-    http.end();
-    client.stop();
-    workerSetOtaStatus("Ungültige Firmware-Größe (" + String(totalLen) + " Bytes).", TONE_RED, 0, false, 0);
-    return;
-  }
-
-  // =========================================================================
-  // PHASE 1 (5% -> 75%): Komplette Firmware in den 8 MB OPI-PSRAM laden!
-  // Keine Flash-Schreibvorgaenge waehrend des Downloads -> 0 % Display-Flackern
-  // und 100 % sicherer Download mit praezisem Ladebalken vor dem Flashen.
-  // =========================================================================
-  uint8_t *psramBuf = (uint8_t *)heap_caps_malloc((size_t)totalLen, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  if (!psramBuf) {
-    http.end();
-    client.stop();
-    workerSetOtaStatus("Zu wenig PSRAM für Firmware-Puffer (" + String(totalLen / 1024) + " KB).", TONE_RED, 0, false, 0);
-    return;
-  }
-
-  WiFiClient *stream = http.getStreamPtr();
+  uint8_t *psramBuf = nullptr;
+  size_t totalLen = 0;
   size_t got = 0;
+  String expectedSha256 = "";
+  String lastErrMsg = "Download fehlgeschlagen.";
   int lastReportedPct = 4;
-  uint32_t lastReadMs = millis();
+  size_t lastAttemptGot = 0;
 
-  workerSetOtaStatus("Lade Firmware herunter... 0 / " + String(totalLen / 1024) + " KB", TONE_MUTED, 5, true, 1);
+  const int MAX_ATTEMPTS = 8;
+  const char *collectHdrs[] = {"X-Firmware-SHA256", "X-Firmware-Total-Size", "Content-Range"};
 
-  while (got < (size_t)totalLen) {
-    size_t avail = stream->available();
-    if (avail > 0) {
-      size_t toRead = avail > 4096 ? 4096 : avail;
-      size_t remain = (size_t)totalLen - got;
-      if (toRead > remain) toRead = remain;
-      int n = stream->readBytes(psramBuf + got, toRead);
-      if (n > 0) {
-        lastReadMs = millis();
-        got += (size_t)n;
-        int dlPct = (int)((got * 100ULL) / (size_t)totalLen);
-        int uiPct = 5 + (dlPct * 70) / 100; // 5..75 %
-        if (uiPct >= lastReportedPct + 2 || got == (size_t)totalLen) {
-          lastReportedPct = uiPct;
-          workerSetOtaStatus(
-            "Lade Firmware herunter... " + String(got / 1024) + " / " + String(totalLen / 1024) + " KB",
-            TONE_MUTED, uiPct, true, 1
-          );
+  for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    if (attempt > 1) {
+      bool noProgress = (got == lastAttemptGot);
+      workerSetOtaStatus(
+        "Setze Download fort (" + String(got / 1024) + (totalLen > 0 ? (" / " + String(totalLen / 1024) + " KB") : " KB") +
+          ", Versuch " + String(attempt) + "/" + String(MAX_ATTEMPTS) + ")...",
+        TONE_AMBER, lastReportedPct > 5 ? lastReportedPct : 5, true, 1
+      );
+      vTaskDelay(pdMS_TO_TICKS(450));
+      // Bei Verbindungsverlust ODER wenn ein Versuch gar kein Byte brachte (Zombie-WLAN):
+      // WLAN sauber neu aufbauen!
+      bool forceWifiHeal = (WiFi.status() != WL_CONNECTED) || (noProgress && (attempt == 3 || attempt == 5 || attempt == 7));
+      if (forceWifiHeal) {
+        if (!workerConnectWifi(c, WiFi.status() == WL_CONNECTED, false)) {
+          lastErrMsg = "WLAN während Download verloren.";
+          continue;
         }
-        vTaskDelay(1);
+        WiFi.setSleep(false);
+        esp_wifi_set_ps(WIFI_PS_NONE);
+        vTaskDelay(pdMS_TO_TICKS(250));
       }
     } else {
-      if (!client.connected() && !stream->available()) {
+      workerSetOtaStatus("Fordere Firmware-Datei von ForgeBase an...", TONE_MUTED, 4, true, 1);
+    }
+    lastAttemptGot = got;
+
+    WiFiClient client;
+    client.setNoDelay(true);
+    HTTPClient http;
+    http.useHTTP10(true);
+    http.setReuse(false);
+    http.setConnectTimeout(12000);
+    http.setTimeout(35000);
+    http.collectHeaders(collectHdrs, 3);
+
+    if (!http.begin(client, url)) {
+      lastErrMsg = "Ungültige Download-URL.";
+      break;
+    }
+    http.addHeader("X-Terminal-Token", c.fbToken);
+    http.addHeader("X-Terminal-Firmware", TERMINAL_FW_VERSION);
+
+    bool requestedRange = (psramBuf != nullptr && totalLen > 0 && got > 0 && got < totalLen);
+    if (requestedRange) {
+      http.addHeader("Range", "bytes=" + String((unsigned long)got) + "-" + String((unsigned long)(totalLen - 1)));
+    }
+
+    int code = http.GET();
+    if (code != 200 && code != 206) {
+      lastErrMsg = (code < 0)
+        ? workerDescribeHttpError(code)
+        : ("Download fehlgeschlagen (HTTP " + String(code) + ")");
+      http.end();
+      client.stop();
+      if (code == 401 || code == 403 || code == 404) {
+        break; // Permanente Fehler nicht wiederholen
+      }
+      continue;
+    }
+
+    String hdrSha = http.header("X-Firmware-SHA256");
+    hdrSha.trim();
+    hdrSha.toLowerCase();
+    if (hdrSha.length() == 64 && expectedSha256.length() == 0) {
+      expectedSha256 = hdrSha;
+    }
+
+    int respSize = http.getSize();
+    if (!requestedRange || code == 200) {
+      // Vollstaendiger Download (oder aelterer Server ohne Range-Support)
+      if (respSize <= 65536 || respSize > (4 * 1024 * 1024)) {
+        lastErrMsg = "Ungültige Firmware-Größe (" + String(respSize) + " Bytes).";
+        http.end();
+        client.stop();
         break;
       }
-      if ((millis() - lastReadMs) > 25000UL) {
-        break;
+      if (!psramBuf || totalLen != (size_t)respSize) {
+        if (psramBuf) {
+          heap_caps_free(psramBuf);
+          psramBuf = nullptr;
+        }
+        totalLen = (size_t)respSize;
+        psramBuf = (uint8_t *)heap_caps_malloc(totalLen, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!psramBuf) {
+          lastErrMsg = "Zu wenig PSRAM für Firmware-Puffer (" + String(totalLen / 1024) + " KB).";
+          http.end();
+          client.stop();
+          break;
+        }
       }
-      vTaskDelay(pdMS_TO_TICKS(5));
+      got = 0;
+      lastReportedPct = 5;
+      workerSetOtaStatus("Lade Firmware herunter... 0 / " + String(totalLen / 1024) + " KB", TONE_MUTED, 5, true, 1);
+    } else {
+      // HTTP 206 Partial Content: nahtlos ab 'got' weiterschreiben
+      if (respSize > 0 && (got + (size_t)respSize) != totalLen) {
+        // Server hat evtl. neue Version oder unerwartete Range -> neu beginnen
+        http.end();
+        client.stop();
+        got = 0;
+        continue;
+      }
+    }
+
+    WiFiClient *stream = http.getStreamPtr();
+    uint32_t lastReadMs = millis();
+    uint32_t disconnectedSinceMs = 0;
+
+    while (got < totalLen) {
+      int avail = stream->available();
+      if (avail > 0) {
+        disconnectedSinceMs = 0;
+        size_t toRead = (size_t)avail > 4096 ? 4096 : (size_t)avail;
+        size_t remain = totalLen - got;
+        if (toRead > remain) toRead = remain;
+        int n = stream->read(psramBuf + got, toRead);
+        if (n > 0) {
+          lastReadMs = millis();
+          got += (size_t)n;
+          int dlPct = (int)((got * 100ULL) / totalLen);
+          int uiPct = 5 + (dlPct * 70) / 100; // 5..75 %
+          if (uiPct >= lastReportedPct + 2 || got == totalLen) {
+            lastReportedPct = uiPct;
+            workerSetOtaStatus(
+              "Lade Firmware herunter... " + String(got / 1024) + " / " + String(totalLen / 1024) + " KB",
+              TONE_MUTED, uiPct, true, 1
+            );
+          }
+          vTaskDelay(1);
+        }
+      } else {
+        if (!stream->connected()) {
+          // 350 ms Nachlaufzeit, damit letzte TCP-Pakete aus dem LwIP-Puffer noch sicher geleert werden!
+          if (disconnectedSinceMs == 0) {
+            disconnectedSinceMs = millis();
+          } else if ((millis() - disconnectedSinceMs) > 350UL) {
+            lastErrMsg = "Verbindung unterbrochen (" + String(got / 1024) + " / " + String(totalLen / 1024) + " KB).";
+            break;
+          }
+        }
+        if ((millis() - lastReadMs) > 12000UL) {
+          lastErrMsg = "Download-Zeitüberschreitung (" + String(got / 1024) + " / " + String(totalLen / 1024) + " KB).";
+          break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(5));
+      }
+    }
+
+    http.end();
+    client.stop();
+
+    if (got == totalLen) {
+      break; // Komplett heruntergeladen!
     }
   }
 
-  http.end();
-  client.stop();
-
-  if (got != (size_t)totalLen) {
-    heap_caps_free(psramBuf);
+  if (!psramBuf || totalLen == 0 || got != totalLen) {
+    if (psramBuf) heap_caps_free(psramBuf);
     workerSetOtaStatus(
-      "Download abgebrochen (" + String(got / 1024) + " / " + String(totalLen / 1024) + " KB).",
+      totalLen > 0
+        ? ("Download abgebrochen (" + String(got / 1024) + " / " + String(totalLen / 1024) + " KB): " + lastErrMsg)
+        : lastErrMsg,
       TONE_RED, 0, false, 0
     );
     return;
@@ -2205,13 +2293,32 @@ static void workerOtaInstall(const TerminalConfig &c) {
     return;
   }
 
+  // SHA-256 Integritaetspruefung (sofern vom ForgeBase-Server geliefert)
+  if (expectedSha256.length() == 64) {
+    workerSetOtaStatus("Prüfe Prüfsumme (SHA-256)...", TONE_MUTED, 76, true, 1);
+    uint8_t digest[32];
+    mbedtls_sha256(psramBuf, totalLen, digest, 0);
+    char hexBuf[65];
+    static const char hexChars[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+      hexBuf[i * 2] = hexChars[(digest[i] >> 4) & 0x0F];
+      hexBuf[i * 2 + 1] = hexChars[digest[i] & 0x0F];
+    }
+    hexBuf[64] = '\0';
+    if (!expectedSha256.equalsIgnoreCase(String(hexBuf))) {
+      heap_caps_free(psramBuf);
+      workerSetOtaStatus("Prüfsummenfehler (SHA-256) – Flash wurde nicht verändert.", TONE_RED, 0, false, 0);
+      return;
+    }
+  }
+
   // =========================================================================
-  // PHASE 2 (75% -> 100%): Flash-Schreiben ueber 4 KB internen SRAM-Puffer!
-  // Display-Backlight wird fuer die ~3-4 Sek. Flash-Schreibphase abgeschaltet
-  // (verhindert jegliches RGB-Flackern), danach gruener 100%-Screen & Neustart.
+  // PHASE 2 (78% -> 100%): Flash-Schreiben ueber 4 KB internen SRAM-Puffer!
+  // Core-1 LVGL & RGB-Resync pausieren waehrenddessen sauber (g_otaFlashing),
+  // Backlight kurz aus -> 0 % Flackern & maximale Flash-Stabilitaet.
   // =========================================================================
   workerSetOtaStatus("Download geprüft – schreibe in Flash (Display kurz dunkel)...", TONE_MUTED, 78, true, 1);
-  vTaskDelay(pdMS_TO_TICKS(500));
+  vTaskDelay(pdMS_TO_TICKS(450));
 
   uint8_t *sramChunk = (uint8_t *)heap_caps_malloc(4096, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   if (!sramChunk) {
@@ -2220,13 +2327,16 @@ static void workerOtaInstall(const TerminalConfig &c) {
     return;
   }
 
+  g_otaFlashing = true;
+  vTaskDelay(pdMS_TO_TICKS(60));
   setBacklight(false);
   vTaskDelay(pdMS_TO_TICKS(40));
 
-  if (!Update.begin((size_t)totalLen, U_FLASH)) {
+  if (!Update.begin(totalLen, U_FLASH)) {
     String err = String(Update.errorString());
     heap_caps_free(sramChunk);
     heap_caps_free(psramBuf);
+    g_otaFlashing = false;
     setBacklight(true);
     resyncRgbDisplay();
     workerSetOtaStatus("OTA-Start fehlgeschlagen: " + err + " (OTA-Partition?)", TONE_RED, 0, false, 0);
@@ -2237,8 +2347,8 @@ static void workerOtaInstall(const TerminalConfig &c) {
   bool writeFailed = false;
   String writeErr = "";
 
-  while (written < (size_t)totalLen) {
-    size_t n = (size_t)totalLen - written;
+  while (written < totalLen) {
+    size_t n = totalLen - written;
     if (n > 4096) n = 4096;
     // Niemals direkt aus PSRAM in Update.write() flashen -> ueber internen SRAM kopieren!
     memcpy(sramChunk, psramBuf + written, n);
@@ -2250,7 +2360,7 @@ static void workerOtaInstall(const TerminalConfig &c) {
     }
     written += w;
     // Nach jedem 4-KB-Block kurz abgeben -> fuettert Core-0 Task-Watchdog zuverlaessig!
-    vTaskDelay(1);
+    vTaskDelay(pdMS_TO_TICKS(2));
   }
 
   heap_caps_free(sramChunk);
@@ -2258,6 +2368,7 @@ static void workerOtaInstall(const TerminalConfig &c) {
 
   if (writeFailed) {
     Update.abort();
+    g_otaFlashing = false;
     resyncRgbDisplay();
     vTaskDelay(pdMS_TO_TICKS(40));
     setBacklight(true);
@@ -2267,6 +2378,7 @@ static void workerOtaInstall(const TerminalConfig &c) {
 
   if (!Update.end(true) || !Update.isFinished()) {
     String err = String(Update.errorString());
+    g_otaFlashing = false;
     resyncRgbDisplay();
     vTaskDelay(pdMS_TO_TICKS(40));
     setBacklight(true);
@@ -2274,6 +2386,7 @@ static void workerOtaInstall(const TerminalConfig &c) {
     return;
   }
 
+  g_otaFlashing = false;
   workerSetOtaStatus("Update erfolgreich installiert! Starte neu...", TONE_GREEN, 100, true, 1);
   resyncRgbDisplay();
   vTaskDelay(pdMS_TO_TICKS(80));
@@ -7549,6 +7662,10 @@ void setup() {
 }
 
 void loop() {
+  if (g_otaFlashing) {
+    delay(20);
+    return;
+  }
   lv_timer_handler();
 
   if (pendingRestartAtMs != 0 && (int32_t)(millis() - pendingRestartAtMs) >= 0) {
