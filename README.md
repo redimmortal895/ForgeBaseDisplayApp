@@ -53,6 +53,7 @@ Eigenständige ESP32-S3-Firmware für das **ForgeBase Werkstatt-Touch-Terminal**
 3. Flashe die `forgebase-terminal-full.bin` an Offset **`0x0`** mit z. B.:
    - [ESP Web Flasher (Chrome/Edge)](https://esp.huhn.me/) oder
    - `esptool.py --chip esp32s3 write_flash 0x0 forgebase-terminal-full.bin`
+4. Nach dem Flashen einmal kurz **RESET** drücken (oder USB kurz ab- und wieder anstecken) und danach das PN532 wieder an `UART2` anschließen.
 
 ### Variante B – Selbst bauen mit VS Code & PlatformIO
 

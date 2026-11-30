@@ -48,7 +48,7 @@ jobs:
           BOOT_APP0=$(find "$HOME/.platformio/packages" -name "boot_app0.bin" | head -n 1)
           python -m esptool --chip esp32s3 merge_bin \
             -o "$OUT_DIR/forgebase-terminal-full.bin" \
-            --flash_mode qio \
+            --flash_mode dio \
             --flash_freq 80m \
             --flash_size 16MB \
             0x0 "$BUILD_DIR/bootloader.bin" \
