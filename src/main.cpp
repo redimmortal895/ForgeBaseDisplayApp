@@ -24,10 +24,11 @@
 #include <ESP_Panel_Library.h>
 #include <lvgl.h>
 #include <vector>
+#include <algorithm>
 #include "fb_fonts_de.h"
 #include "pn532_uart.h"
 
-#define TERMINAL_FW_VERSION "0.5.2"
+#define TERMINAL_FW_VERSION "0.6.0"
 
 // ============================================================
 // PERSISTENTE EINSTELLUNGEN (NVS / Preferences)
@@ -46,6 +47,8 @@ struct TerminalConfig {
   bool lightMode        = false;   // false = Dark Mode, true = Hell-Modus (Light Mode)
   uint8_t brightnessPct = 100;     // 25..100 % Software-Helligkeits-Dimmer
   bool rotate180        = false;   // false = Normal (0 Grad), true = Gedreht (180 Grad)
+  uint8_t deviceSortMode = 0;      // 0=ID, 1=Name A-Z, 2=Name Z-A, 3=Status, 4=Kategorie
+  bool setupDone        = false;   // true nach Erst-Einrichtung oder bestehender Konfig
 };
 
 Preferences prefs;
@@ -245,7 +248,9 @@ static bool screenIsSleeping = false;
 static bool swallowTouchUntilRelease = false;
 
 enum ActiveScreenId : uint8_t {
-  SCR_HOME = 0,
+  SCR_BOOT = 0,
+  SCR_WIZARD,
+  SCR_HOME,
   SCR_DEVICES,
   SCR_DEVICE_DETAIL,
   SCR_MATERIALS,
@@ -255,13 +260,14 @@ enum ActiveScreenId : uint8_t {
   SCR_NFC,
   SCR_SETTINGS
 };
-static ActiveScreenId activeScreen = SCR_HOME;
+static ActiveScreenId activeScreen = SCR_BOOT;
 
 // ============================================================
 // ASYNCHRONER NETZWERK-WORKER (Core 0 -> UI Core 1)
 // ============================================================
 enum NetJobType : uint8_t {
   NET_JOB_NONE = 0,
+  NET_JOB_BOOT_CHECK,
   NET_JOB_WIFI_CONNECT,
   NET_JOB_BACKEND_TEST,
   NET_JOB_PAIR_TERMINAL,
@@ -367,6 +373,15 @@ struct NetSharedState {
   uint32_t otaSizeBytes = 0;
   String otaStatusText = "Noch nicht geprüft.";
   StatusTone otaTone = TONE_MUTED;
+
+  // Boot-Systemcheck-Status
+  bool bootCheckDone = false;
+  uint8_t bootWifiState = 0;    // 0=pruefe, 1=ok, 2=warn, 3=fehler
+  String bootWifiText = "Prüfe WLAN-Konfiguration...";
+  uint8_t bootBackendState = 0; // 0=wartet/pruefe, 1=ok, 2=warn, 3=fehler
+  String bootBackendText = "Warte auf WLAN...";
+  uint8_t bootDataState = 0;    // 0=wartet/pruefe, 1=ok, 2=warn, 3=fehler
+  String bootDataText = "Warte auf ForgeBase...";
 };
 
 static NetSharedState netState;
@@ -395,6 +410,8 @@ static PN532Uart pn532(Serial0);
 // ============================================================
 // UI-ELEMENTE (Referenzen)
 // ============================================================
+static lv_obj_t *scrBoot = nullptr;
+static lv_obj_t *scrWizard = nullptr;
 static lv_obj_t *scrHome = nullptr;
 static lv_obj_t *scrDevices = nullptr;
 static lv_obj_t *scrDeviceDetail = nullptr;
@@ -453,10 +470,41 @@ static uint32_t lastHandledNfcScanCount = 0;
 
 // Geräteliste UI
 static lv_obj_t *lblDevicesStatus = nullptr;
+static lv_obj_t *ddDeviceSort = nullptr;
 static lv_obj_t *contDevicesList = nullptr;
 static uint32_t lastDevicesAutoRefreshMs = 0;
 static int selectedDeviceId = 0;
 static std::vector<TerminalDeviceSummary> uiDevices;
+
+// Boot-Systemcheck UI
+static lv_obj_t *bootBar = nullptr;
+static lv_obj_t *bootFooterLbl = nullptr;
+static lv_obj_t *bootBtnSkip = nullptr;
+static lv_obj_t *bootRowIcon[4] = {nullptr, nullptr, nullptr, nullptr};
+static lv_obj_t *bootRowText[4] = {nullptr, nullptr, nullptr, nullptr};
+static lv_obj_t *bootDataSummaryLbl = nullptr;
+static uint32_t bootStartedMs = 0;
+static uint32_t bootFinishedAtMs = 0;
+
+// Ersteinrichtungs-Assistent (Wizard) UI
+static uint8_t wizStep = 0;
+static lv_obj_t *wizStepBadge[4] = {nullptr, nullptr, nullptr, nullptr};
+static lv_obj_t *wizStepPanel[4] = {nullptr, nullptr, nullptr, nullptr};
+static lv_obj_t *wizBtnBack = nullptr;
+static lv_obj_t *wizLblBack = nullptr;
+static lv_obj_t *wizBtnNext = nullptr;
+static lv_obj_t *wizLblNext = nullptr;
+static lv_obj_t *wizDdTheme = nullptr;
+static lv_obj_t *wizDdRotation = nullptr;
+static lv_obj_t *wizTaSsid = nullptr;
+static lv_obj_t *wizTaPass = nullptr;
+static lv_obj_t *wizCbHiddenWifi = nullptr;
+static lv_obj_t *wizLblWifiStatus = nullptr;
+static lv_obj_t *wizTaHost = nullptr;
+static lv_obj_t *wizTaPort = nullptr;
+static lv_obj_t *wizTaPairCode = nullptr;
+static lv_obj_t *wizLblPairStatus = nullptr;
+static lv_obj_t *wizLblSummary = nullptr;
 
 // Gerätedetail UI
 static lv_obj_t *lblDetailTitle = nullptr;
@@ -606,6 +654,13 @@ void loadConfig() {
   cfg.brightnessPct  = prefs.getUChar("bright_pct", 100);
   if (cfg.brightnessPct < 25 || cfg.brightnessPct > 100) cfg.brightnessPct = 100;
   cfg.rotate180      = prefs.getBool("rot_180", false);
+  cfg.deviceSortMode = prefs.getUChar("dev_sort", 0);
+  if (cfg.deviceSortMode > 4) cfg.deviceSortMode = 0;
+  cfg.setupDone      = prefs.getBool("setup_done", false);
+  // Bestehende gekoppelte Geraete nach OTA nicht ungewollt in den Erst-Assistenten schicken
+  if (!cfg.setupDone && cfg.wifiSsid.length() > 0 && cfg.fbToken.length() > 0) {
+    cfg.setupDone = true;
+  }
   prefs.end();
 }
 
@@ -631,6 +686,8 @@ void saveConfig() {
   if (prefs.getBool("light_mode", false) != cfg.lightMode)        { prefs.putBool("light_mode", cfg.lightMode); changed = true; }
   if (prefs.getUChar("bright_pct", 255) != cfg.brightnessPct)     { prefs.putUChar("bright_pct", cfg.brightnessPct); changed = true; }
   if (prefs.getBool("rot_180", false) != cfg.rotate180)           { prefs.putBool("rot_180", cfg.rotate180); changed = true; }
+  if (prefs.getUChar("dev_sort", 99) != cfg.deviceSortMode)       { prefs.putUChar("dev_sort", cfg.deviceSortMode); changed = true; }
+  if (prefs.getBool("setup_done", false) != cfg.setupDone)        { prefs.putBool("setup_done", cfg.setupDone); changed = true; }
   prefs.end();
   if (changed) {
     resyncRgbDisplay();
@@ -684,6 +741,10 @@ void openUnitDetailScreen(int unitId, const String &initialTitle, ActiveScreenId
 void openNfcAssignScreen();
 void openNfcScreen();
 void openHomeScreen();
+void openBootScreen();
+void openWizardScreen(uint8_t step = 0);
+static void updateBootScreenUI();
+static void refreshWizardSummary();
 void showNfcToast(const String &msg, lv_color_t accentCol, uint32_t durationMs = 2500);
 
 // ============================================================
@@ -2064,6 +2125,123 @@ static void workerOtaInstall(const TerminalConfig &c) {
   ESP.restart();
 }
 
+static void workerSetBootState(uint8_t wifiSt, const String &wifiTxt,
+                               uint8_t beSt, const String &beTxt,
+                               uint8_t dataSt, const String &dataTxt,
+                               bool done) {
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+    netState.bootWifiState = wifiSt;
+    netState.bootWifiText = wifiTxt;
+    netState.bootBackendState = beSt;
+    netState.bootBackendText = beTxt;
+    netState.bootDataState = dataSt;
+    netState.bootDataText = dataTxt;
+    netState.bootCheckDone = done;
+    netState.dirty = true;
+    xSemaphoreGive(netState.mtx);
+  }
+}
+
+static void workerBootCheck(const TerminalConfig &c) {
+  if (c.wifiSsid.length() == 0) {
+    workerSetBootState(
+      2, "Noch nicht eingerichtet",
+      2, "Einrichtung erforderlich",
+      2, "Starte Ersteinrichtungs-Assistent...",
+      true
+    );
+    return;
+  }
+
+  workerSetBootState(
+    0, "Verbinde mit „" + c.wifiSsid + "“...",
+    0, "Warte auf WLAN...",
+    0, "Warte auf ForgeBase...",
+    false
+  );
+
+  if (!workerConnectWifi(c, false, false)) {
+    workerSetBootState(
+      3, workerDescribeWifiError(),
+      3, "Ohne WLAN nicht erreichbar",
+      2, "Offline-Start (Daten nicht geladen)",
+      true
+    );
+    return;
+  }
+
+  String wifiOkTxt = "Verbunden (" + WiFi.localIP().toString() + ", " + String(WiFi.RSSI()) + " dBm)";
+
+  if (c.fbToken.length() == 0) {
+    workerSetBootState(
+      1, wifiOkTxt,
+      2, "Noch nicht mit ForgeBase gekoppelt",
+      2, "Kopplung über Assistent oder Einstellungen",
+      true
+    );
+    return;
+  }
+
+  workerSetBootState(
+    1, wifiOkTxt,
+    0, "Prüfe ForgeBase (" + c.fbHost + ":" + String(c.fbPort) + ")...",
+    0, "Lade Geräte...",
+    false
+  );
+
+  workerFetchDevices(c);
+
+  bool beOk = false;
+  String devErr;
+  size_t devCount = 0;
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+    beOk = netState.lastBackendOk;
+    devErr = netState.devicesError;
+    devCount = netState.devices.size();
+    xSemaphoreGive(netState.mtx);
+  }
+
+  if (!beOk) {
+    workerSetBootState(
+      1, wifiOkTxt,
+      3, devErr.length() > 0 ? devErr : "ForgeBase nicht erreichbar",
+      2, "Offline-Start (Prüfung in Einstellungen möglich)",
+      true
+    );
+    return;
+  }
+
+  String tName = c.fbTerminalName.length() > 0 ? c.fbTerminalName : "Terminal";
+  String beOkTxt = "Verbunden als " + tName + " (" + c.fbHost + ")";
+
+  workerSetBootState(
+    1, wifiOkTxt,
+    1, beOkTxt,
+    0, String(devCount) + " Geräte geladen – lade Material & Update...",
+    false
+  );
+
+  workerFetchMaterials(c, false);
+  workerOtaCheck(c, true);
+
+  int matTotal = 0;
+  bool otaAvail = false;
+  String otaVer;
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+    matTotal = netState.materialsTotalCount;
+    otaAvail = netState.otaUpdateAvailable;
+    otaVer = netState.otaLatestVersion;
+    xSemaphoreGive(netState.mtx);
+  }
+
+  String dataTxt = String(devCount) + " Geräte  |  " + String(matTotal) + " Materialien";
+  if (otaAvail && otaVer.length() > 0) {
+    dataTxt += "  |  Update v" + otaVer + " verfügbar";
+  }
+
+  workerSetBootState(1, wifiOkTxt, 1, beOkTxt, 1, dataTxt, true);
+}
+
 static void netWorkerTask(void *pvParameters) {
   for (;;) {
     NetJobType job = NET_JOB_NONE;
@@ -2088,6 +2266,9 @@ static void netWorkerTask(void *pvParameters) {
     }
 
     switch (job) {
+      case NET_JOB_BOOT_CHECK:
+        workerBootCheck(c);
+        break;
       case NET_JOB_WIFI_CONNECT:
         if (workerConnectWifi(c, true, true)) {
           workerSetSettingsStatus("WLAN verbunden (" + WiFi.localIP().toString() + ")", TONE_GREEN);
@@ -2373,7 +2554,11 @@ static void openInputEditor(lv_obj_t *targetTa, const char *title, bool isSecret
 }
 
 static void buildInputEditorOverlay() {
-  editorOverlay = lv_obj_create(scrSettings);
+  if (editorOverlay) {
+    lv_obj_del(editorOverlay);
+    editorOverlay = nullptr;
+  }
+  editorOverlay = lv_obj_create(lv_layer_top());
   lv_obj_set_size(editorOverlay, SCREEN_W, SCREEN_H);
   lv_obj_set_pos(editorOverlay, 0, 0);
   lv_obj_set_style_bg_color(editorOverlay, COL_BG, 0);
@@ -2497,14 +2682,14 @@ static lv_obj_t *createAppTile(lv_obj_t *parent, lv_coord_t x, lv_coord_t y, lv_
   lv_obj_set_style_bg_opa(tile, LV_OPA_COVER, 0);
   lv_obj_set_style_border_color(tile, dimmed ? COL_BORDER : accentCol, 0);
   lv_obj_set_style_border_width(tile, dimmed ? 1 : 2, 0);
-  lv_obj_set_style_border_opa(tile, dimmed ? LV_OPA_60 : LV_OPA_70, 0);
-  lv_obj_set_style_radius(tile, 22, 0);
+  lv_obj_set_style_border_opa(tile, dimmed ? LV_OPA_70 : LV_OPA_70, 0);
+  lv_obj_set_style_radius(tile, 20, 0);
   lv_obj_set_style_shadow_width(tile, 0, 0);
-  lv_obj_set_style_pad_all(tile, 18, 0);
+  lv_obj_set_style_pad_all(tile, 16, 0);
 
   // Runder farbiger Icon-Badge
   lv_obj_t *circle = lv_obj_create(tile);
-  lv_obj_set_size(circle, 60, 60);
+  lv_obj_set_size(circle, 52, 52);
   lv_obj_align(circle, LV_ALIGN_TOP_LEFT, 0, 0);
   lv_obj_set_style_bg_color(circle, accentCol, 0);
   lv_obj_set_style_bg_opa(circle, dimmed ? LV_OPA_30 : LV_OPA_COVER, 0);
@@ -2515,20 +2700,41 @@ static lv_obj_t *createAppTile(lv_obj_t *parent, lv_coord_t x, lv_coord_t y, lv_
 
   lv_obj_t *lIcon = lv_label_create(circle);
   lv_label_set_text(lIcon, iconSym);
-  lv_obj_set_style_text_font(lIcon, &fb_font_de_28, 0);
-  lv_obj_set_style_text_color(lIcon, COL_WHITE, 0);
+  lv_obj_set_style_text_font(lIcon, &fb_font_de_24, 0);
+  lv_obj_set_style_text_color(lIcon, dimmed ? COL_MUTED : COL_WHITE, 0);
   lv_obj_center(lIcon);
+
+  if (dimmed) {
+    lv_obj_t *badge = lv_obj_create(tile);
+    lv_obj_set_size(badge, LV_SIZE_CONTENT, 24);
+    lv_obj_align(badge, LV_ALIGN_TOP_RIGHT, 0, 2);
+    lv_obj_set_style_bg_color(badge, COL_CARD_DARK, 0);
+    lv_obj_set_style_border_color(badge, COL_BORDER, 0);
+    lv_obj_set_style_border_width(badge, 1, 0);
+    lv_obj_set_style_radius(badge, 12, 0);
+    lv_obj_set_style_pad_hor(badge, 8, 0);
+    lv_obj_set_style_pad_ver(badge, 2, 0);
+    lv_obj_clear_flag(badge, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(badge, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_t *lB = lv_label_create(badge);
+    lv_label_set_text(lB, "In Planung");
+    lv_obj_set_style_text_font(lB, &fb_font_de_12, 0);
+    lv_obj_set_style_text_color(lB, COL_AMBER, 0);
+    lv_obj_center(lB);
+  }
 
   lv_obj_t *lTitle = lv_label_create(tile);
   lv_label_set_text(lTitle, title);
-  lv_obj_set_style_text_font(lTitle, &fb_font_de_24, 0);
+  lv_obj_set_style_text_font(lTitle, &fb_font_de_20, 0);
   lv_obj_set_style_text_color(lTitle, dimmed ? COL_MUTED : COL_TEXT, 0);
   lv_obj_align(lTitle, LV_ALIGN_BOTTOM_LEFT, 0, -24);
 
   lv_obj_t *lSub = lv_label_create(tile);
   lv_label_set_text(lSub, subtitle);
+  lv_label_set_long_mode(lSub, LV_LABEL_LONG_DOT);
+  lv_obj_set_width(lSub, w - 34);
   lv_obj_set_style_text_font(lSub, &fb_font_de_14, 0);
-  lv_obj_set_style_text_color(lSub, COL_MUTED, 0);
+  lv_obj_set_style_text_color(lSub, dimmed ? COL_AMBER : COL_MUTED, 0);
   lv_obj_align(lSub, LV_ALIGN_BOTTOM_LEFT, 0, 0);
   if (outSubLbl) *outSubLbl = lSub;
 
@@ -2599,15 +2805,15 @@ void buildHomeScreen() {
   lv_obj_set_style_text_font(lblNfcBadge, &fb_font_de_14, 0);
   lv_obj_center(lblNfcBadge);
 
-  // App-Kachel-Raster (2x2 grosse runde Kacheln, sauber erweiterbar)
-  const lv_coord_t tileW = 362;
-  const lv_coord_t tileH = 166;
-  const lv_coord_t gapX  = 24;
-  const lv_coord_t gapY  = 20;
-  const lv_coord_t startX = 26;
-  const lv_coord_t startY = 86;
+  // App-Kachel-Raster (3x2 grosse runde Kacheln, sauber auf 800x480 ausgerichtet)
+  const lv_coord_t tileW = 240;
+  const lv_coord_t tileH = 170;
+  const lv_coord_t gapX  = 18;
+  const lv_coord_t gapY  = 18;
+  const lv_coord_t startX = 22;
+  const lv_coord_t startY = 84;
 
-  // Kachel 1: Geräteliste
+  // Reihe 1, Spalte 1: Geräteliste
   createAppTile(
     scrHome, startX, startY, tileW, tileH,
     LV_SYMBOL_LIST, COL_BLUE,
@@ -2616,29 +2822,51 @@ void buildHomeScreen() {
     &lblTileDevicesSub
   );
 
-  // Kachel 2: NFC-Reader
+  // Reihe 1, Spalte 2: Material (Bestand, Spulen & Live-NFC)
   createAppTile(
-    scrHome, startX + tileW + gapX, startY, tileW, tileH,
-    LV_SYMBOL_WIFI, COL_GREEN,
-    "NFC-Reader", "PN532 bereit",
-    [](lv_event_t *) { openNfcScreen(); },
-    &lblTileNfcSub
-  );
-
-  // Kachel 3: Material (Bestand, Spulen & Live-NFC)
-  createAppTile(
-    scrHome, startX, startY + tileH + gapY, tileW, tileH,
+    scrHome, startX + (tileW + gapX) * 1, startY, tileW, tileH,
     LV_SYMBOL_DRIVE, COL_PURPLE,
     "Material", "Bestand & Spulen",
     [](lv_event_t *) { openMaterialsScreen(); },
     &lblTileMaterialSub
   );
 
-  // Kachel 4: Einstellungen
+  // Reihe 1, Spalte 3: Aufträge (Platzhalter)
   createAppTile(
-    scrHome, startX + tileW + gapX, startY + tileH + gapY, tileW, tileH,
+    scrHome, startX + (tileW + gapX) * 2, startY, tileW, tileH,
+    LV_SYMBOL_FILE, COL_AMBER,
+    "Aufträge", "Noch nicht umgesetzt",
+    [](lv_event_t *) {
+      showNfcToast(LV_SYMBOL_FILE "  Aufträge – Noch nicht umgesetzt", COL_AMBER, 2600);
+    },
+    nullptr, true
+  );
+
+  // Reihe 2, Spalte 1: TimeLine (Platzhalter)
+  createAppTile(
+    scrHome, startX, startY + tileH + gapY, tileW, tileH,
+    LV_SYMBOL_LOOP, COL_AMBER,
+    "TimeLine", "Noch nicht umgesetzt",
+    [](lv_event_t *) {
+      showNfcToast(LV_SYMBOL_LOOP "  TimeLine – Noch nicht umgesetzt", COL_AMBER, 2600);
+    },
+    nullptr, true
+  );
+
+  // Reihe 2, Spalte 2: NFC-Reader
+  createAppTile(
+    scrHome, startX + (tileW + gapX) * 1, startY + tileH + gapY, tileW, tileH,
+    LV_SYMBOL_WIFI, COL_GREEN,
+    "NFC-Reader", "PN532 bereit",
+    [](lv_event_t *) { openNfcScreen(); },
+    &lblTileNfcSub
+  );
+
+  // Reihe 2, Spalte 3: Einstellungen
+  createAppTile(
+    scrHome, startX + (tileW + gapX) * 2, startY + tileH + gapY, tileW, tileH,
     LV_SYMBOL_SETTINGS, COL_SLATE,
-    "Einstellungen", "WLAN, Kopplung & Energie",
+    "Einstellungen", "WLAN, Kopplung & System",
     [](lv_event_t *) { openSettingsScreen(0); }
   );
 
@@ -2684,16 +2912,52 @@ void buildDevicesScreen() {
     }
   }, LV_EVENT_CLICKED, nullptr);
 
-  lblDevicesStatus = lv_label_create(header);
+  // Sortier- & Status-Leiste unter dem Header
+  lv_obj_t *sortBar = lv_obj_create(scrDevices);
+  lv_obj_set_size(sortBar, SCREEN_W - 24, 44);
+  lv_obj_align(sortBar, LV_ALIGN_TOP_MID, 0, 66);
+  lv_obj_set_style_bg_color(sortBar, COL_CARD, 0);
+  lv_obj_set_style_border_color(sortBar, COL_BORDER, 0);
+  lv_obj_set_style_border_width(sortBar, 1, 0);
+  lv_obj_set_style_radius(sortBar, 12, 0);
+  lv_obj_set_style_pad_hor(sortBar, 14, 0);
+  lv_obj_set_style_pad_ver(sortBar, 4, 0);
+  lv_obj_clear_flag(sortBar, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *lblSort = lv_label_create(sortBar);
+  lv_label_set_text(lblSort, "Sortierung:");
+  lv_obj_set_style_text_font(lblSort, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lblSort, COL_MUTED, 0);
+  lv_obj_align(lblSort, LV_ALIGN_LEFT_MID, 0, 0);
+
+  ddDeviceSort = lv_dropdown_create(sortBar);
+  lv_dropdown_set_options(ddDeviceSort,
+    "ID (aufsteigend)\n"
+    "Name (A - Z)\n"
+    "Name (Z - A)\n"
+    "Status (Aktiv zuerst)\n"
+    "Kategorie (A - Z)");
+  lv_dropdown_set_selected(ddDeviceSort, cfg.deviceSortMode <= 4 ? cfg.deviceSortMode : 0);
+  lv_obj_set_size(ddDeviceSort, 240, 34);
+  lv_obj_align(ddDeviceSort, LV_ALIGN_LEFT_MID, 88, 0);
+  lv_obj_set_style_text_font(ddDeviceSort, &fb_font_de_14, 0);
+  lv_obj_add_event_cb(ddDeviceSort, [](lv_event_t *e) {
+    uint16_t sel = lv_dropdown_get_selected(lv_event_get_target(e));
+    cfg.deviceSortMode = (sel <= 4) ? (uint8_t)sel : 0;
+    saveConfig();
+    renderDevicesListUI();
+  }, LV_EVENT_VALUE_CHANGED, nullptr);
+
+  lblDevicesStatus = lv_label_create(sortBar);
   lv_label_set_text(lblDevicesStatus, "");
   lv_obj_set_style_text_font(lblDevicesStatus, &fb_font_de_14, 0);
   lv_obj_set_style_text_color(lblDevicesStatus, COL_MUTED, 0);
-  lv_obj_align_to(lblDevicesStatus, btnRefresh, LV_ALIGN_OUT_LEFT_MID, -14, 0);
+  lv_obj_align(lblDevicesStatus, LV_ALIGN_RIGHT_MID, 0, 0);
 
   // Scrollbare Geräteliste
   contDevicesList = lv_obj_create(scrDevices);
-  lv_obj_set_size(contDevicesList, SCREEN_W - 24, SCREEN_H - 74);
-  lv_obj_align(contDevicesList, LV_ALIGN_TOP_MID, 0, 68);
+  lv_obj_set_size(contDevicesList, SCREEN_W - 24, SCREEN_H - 118);
+  lv_obj_align(contDevicesList, LV_ALIGN_TOP_MID, 0, 114);
   lv_obj_set_style_bg_opa(contDevicesList, LV_OPA_TRANSP, 0);
   lv_obj_set_style_border_width(contDevicesList, 0, 0);
   lv_obj_set_style_pad_all(contDevicesList, 6, 0);
@@ -2701,6 +2965,20 @@ void buildDevicesScreen() {
   lv_obj_set_flex_flow(contDevicesList, LV_FLEX_FLOW_COLUMN);
   lv_obj_set_scroll_dir(contDevicesList, LV_DIR_VER);
   lv_obj_clear_flag(contDevicesList, LV_OBJ_FLAG_SCROLL_ELASTIC);
+}
+
+static String toLowerCopy(const String &s) {
+  String out = s;
+  out.toLowerCase();
+  return out;
+}
+
+static int deviceLiveStatusRank(const String &st) {
+  if (st == "printing" || st == "running" || st == "active" || st == "heating") return 0;
+  if (st == "paused") return 1;
+  if (st == "error" || st == "fault") return 2;
+  if (st == "idle" || st == "ready" || st == "online" || st == "standby") return 3;
+  return 4;
 }
 
 void renderDevicesListUI() {
@@ -2731,7 +3009,7 @@ void renderDevicesListUI() {
       lv_obj_set_style_text_color(lblDevicesStatus, COL_MUTED, 0);
     }
     lv_label_set_text(lblDevicesStatus, st.c_str());
-    lv_obj_align(lblDevicesStatus, LV_ALIGN_RIGHT_MID, -162, 0);
+    lv_obj_align(lblDevicesStatus, LV_ALIGN_RIGHT_MID, 0, 0);
   }
 
   if (err == "NOT_PAIRED") {
@@ -2782,6 +3060,39 @@ void renderDevicesListUI() {
 
   uiDevices = list;
 
+  // Geräteliste nach gewählter Sortierung ordnen
+  const uint8_t sortMode = cfg.deviceSortMode;
+  std::sort(uiDevices.begin(), uiDevices.end(), [sortMode](const TerminalDeviceSummary &a, const TerminalDeviceSummary &b) {
+    if (sortMode == 1) { // Name A - Z
+      int cmp = toLowerCopy(a.name).compareTo(toLowerCopy(b.name));
+      if (cmp != 0) return cmp < 0;
+      return a.id < b.id;
+    }
+    if (sortMode == 2) { // Name Z - A
+      int cmp = toLowerCopy(a.name).compareTo(toLowerCopy(b.name));
+      if (cmp != 0) return cmp > 0;
+      return a.id < b.id;
+    }
+    if (sortMode == 3) { // Status (Aktiv zuerst)
+      int ra = deviceLiveStatusRank(a.liveStatus);
+      int rb = deviceLiveStatusRank(b.liveStatus);
+      if (ra != rb) return ra < rb;
+      if (a.isOnline != b.isOnline) return a.isOnline && !b.isOnline;
+      int cmp = toLowerCopy(a.name).compareTo(toLowerCopy(b.name));
+      if (cmp != 0) return cmp < 0;
+      return a.id < b.id;
+    }
+    if (sortMode == 4) { // Kategorie A - Z
+      int cmpCat = toLowerCopy(a.category).compareTo(toLowerCopy(b.category));
+      if (cmpCat != 0) return cmpCat < 0;
+      int cmpName = toLowerCopy(a.name).compareTo(toLowerCopy(b.name));
+      if (cmpName != 0) return cmpName < 0;
+      return a.id < b.id;
+    }
+    // 0 = ID aufsteigend
+    return a.id < b.id;
+  });
+
   for (size_t i = 0; i < uiDevices.size(); i++) {
     const auto &d = uiDevices[i];
     bool hasJobRow = (d.progressPercent >= 0 || d.jobName.length() > 0 || d.timeRemaining.length() > 0 || d.timeElapsed.length() > 0);
@@ -2817,10 +3128,10 @@ void renderDevicesListUI() {
     lv_obj_set_pos(lName, 18, 0);
     lv_obj_clear_flag(lName, LV_OBJ_FLAG_CLICKABLE);
 
-    // Kategorie + Stammdaten-Status + Filament-Hinweis
-    String sub = d.category;
-    if (sub.length() > 0) sub += "  |  ";
-    sub += "Status: " + masterStatusLabel(d.status);
+    // ID + Kategorie + Stammdaten-Status + Filament-Hinweis
+    String sub = "#" + String(d.id);
+    if (d.category.length() > 0) sub += "  |  " + d.category;
+    sub += "  |  Status: " + masterStatusLabel(d.status);
     if (d.loadedHeadsCount > 0) {
       sub += "  |  " + String(d.loadedHeadsCount) + "/" + String(d.toolheadsCount) + " Filament";
     }
@@ -4377,14 +4688,16 @@ static void showWifiScanResultsModal(const std::vector<String> &ssids, const std
   closeWifiScanModal();
   uiScannedSsids = ssids;
 
-  wifiScanModal = lv_obj_create(scrSettings);
+  wifiScanModal = lv_obj_create(lv_layer_top());
   lv_obj_set_size(wifiScanModal, SCREEN_W, SCREEN_H);
   lv_obj_set_pos(wifiScanModal, 0, 0);
   lv_obj_set_style_bg_color(wifiScanModal, lv_color_hex(0x020617), 0);
   lv_obj_set_style_bg_opa(wifiScanModal, LV_OPA_80, 0);
   lv_obj_set_style_border_width(wifiScanModal, 0, 0);
   lv_obj_set_style_radius(wifiScanModal, 0, 0);
+  lv_obj_add_flag(wifiScanModal, LV_OBJ_FLAG_CLICKABLE);
   lv_obj_clear_flag(wifiScanModal, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_move_foreground(wifiScanModal);
 
   lv_obj_t *box = createStyledCard(wifiScanModal, 580, 390);
   lv_obj_center(box);
@@ -4421,9 +4734,14 @@ static void showWifiScanResultsModal(const std::vector<String> &ssids, const std
       lv_obj_set_style_text_color(btn, COL_TEXT, 0);
       lv_obj_add_event_cb(btn, [](lv_event_t *e) {
         size_t idx = (size_t)(uintptr_t)lv_event_get_user_data(e);
-        if (idx < uiScannedSsids.size() && taSsid) {
-          lv_textarea_set_text(taSsid, uiScannedSsids[idx].c_str());
-          if (cbHiddenWifi) lv_obj_clear_state(cbHiddenWifi, LV_STATE_CHECKED);
+        if (idx < uiScannedSsids.size()) {
+          if (activeScreen == SCR_WIZARD && wizTaSsid) {
+            lv_textarea_set_text(wizTaSsid, uiScannedSsids[idx].c_str());
+            if (wizCbHiddenWifi) lv_obj_clear_state(wizCbHiddenWifi, LV_STATE_CHECKED);
+          } else if (taSsid) {
+            lv_textarea_set_text(taSsid, uiScannedSsids[idx].c_str());
+            if (cbHiddenWifi) lv_obj_clear_state(cbHiddenWifi, LV_STATE_CHECKED);
+          }
         }
         closeWifiScanModal();
       }, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
@@ -4717,6 +5035,19 @@ void buildSettingsScreen() {
     }
   }, LV_EVENT_CLICKED, nullptr);
 
+  lv_obj_t *btnStartWiz = lv_btn_create(tabServer);
+  lv_obj_set_size(btnStartWiz, 270, 46);
+  lv_obj_set_pos(btnStartWiz, 290, 208);
+  lv_obj_set_style_bg_color(btnStartWiz, COL_BORDER, 0);
+  lv_obj_set_style_radius(btnStartWiz, 10, 0);
+  lv_obj_t *lWiz = lv_label_create(btnStartWiz);
+  lv_label_set_text(lWiz, LV_SYMBOL_SETTINGS "  Einrichtungs-Assistent");
+  lv_obj_set_style_text_color(lWiz, COL_TEXT, 0);
+  lv_obj_center(lWiz);
+  lv_obj_add_event_cb(btnStartWiz, [](lv_event_t *) {
+    openWizardScreen(0);
+  }, LV_EVENT_CLICKED, nullptr);
+
   // --- TAB 3: DISPLAY & ENERGIE (HELL/DUNKEL, HELLIGKEIT, STANDBY, AUTO-REFRESH, WLAN) ---
   lv_obj_t *lblTheme = lv_label_create(tabPower);
   lv_label_set_text(lblTheme, "Design-Modus:");
@@ -4925,6 +5256,704 @@ void buildSettingsScreen() {
 }
 
 // ============================================================
+// SCREEN 0: BOOT-SPLASH & LIVE-SYSTEMCHECK
+// ============================================================
+static void setBootRowStatus(int idx, uint8_t state, const String &txt) {
+  if (idx < 0 || idx >= 4) return;
+  if (bootRowIcon[idx]) {
+    const char *sym = LV_SYMBOL_REFRESH;
+    lv_color_t col = lv_color_hex(0x38BDF8);
+    if (state == 1)      { sym = LV_SYMBOL_OK;      col = lv_color_hex(0x10B981); }
+    else if (state == 2) { sym = LV_SYMBOL_WARNING; col = lv_color_hex(0xF59E0B); }
+    else if (state == 3) { sym = LV_SYMBOL_CLOSE;   col = lv_color_hex(0xEF4444); }
+    lv_label_set_text(bootRowIcon[idx], sym);
+    lv_obj_set_style_text_color(bootRowIcon[idx], col, 0);
+  }
+  if (bootRowText[idx]) {
+    lv_label_set_text(bootRowText[idx], txt.c_str());
+    lv_color_t tCol = lv_color_hex(0xCBD5E1);
+    if (state == 1)      tCol = lv_color_hex(0x10B981);
+    else if (state == 2) tCol = lv_color_hex(0xFBBF24);
+    else if (state == 3) tCol = lv_color_hex(0xF87171);
+    lv_obj_set_style_text_color(bootRowText[idx], tCol, 0);
+  }
+}
+
+static void finishBootTransition() {
+  bool needsWizard = (!cfg.setupDone && (cfg.wifiSsid.length() == 0 || cfg.fbToken.length() == 0));
+  if (needsWizard) {
+    openWizardScreen(0);
+  } else {
+    openHomeScreen();
+  }
+}
+
+void buildBootScreen() {
+  scrBoot = lv_obj_create(nullptr);
+  lv_obj_set_style_bg_color(scrBoot, lv_color_hex(0x050810), 0);
+  lv_obj_set_style_bg_opa(scrBoot, LV_OPA_COVER, 0);
+  lv_obj_clear_flag(scrBoot, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *lblApp = lv_label_create(scrBoot);
+  lv_label_set_text(lblApp, "ForgeBase Display App");
+  lv_obj_set_style_text_font(lblApp, &fb_font_de_28, 0);
+  lv_obj_set_style_text_color(lblApp, lv_color_hex(0xF8FAFC), 0);
+  lv_obj_align(lblApp, LV_ALIGN_TOP_MID, 0, 22);
+
+  lv_obj_t *lblVer = lv_label_create(scrBoot);
+  lv_label_set_text(lblVer, "ForgeBase Display App wird geladen...   |   Version " TERMINAL_FW_VERSION);
+  lv_obj_set_style_text_font(lblVer, &fb_font_de_16, 0);
+  lv_obj_set_style_text_color(lblVer, lv_color_hex(0x38BDF8), 0);
+  lv_obj_align(lblVer, LV_ALIGN_TOP_MID, 0, 60);
+
+  bootBar = lv_bar_create(scrBoot);
+  lv_obj_set_size(bootBar, 660, 14);
+  lv_obj_align(bootBar, LV_ALIGN_TOP_MID, 0, 92);
+  lv_bar_set_range(bootBar, 0, 100);
+  lv_bar_set_value(bootBar, 15, LV_ANIM_OFF);
+  lv_obj_set_style_bg_color(bootBar, lv_color_hex(0x1E293B), LV_PART_MAIN);
+  lv_obj_set_style_bg_opa(bootBar, LV_OPA_COVER, LV_PART_MAIN);
+  lv_obj_set_style_radius(bootBar, 7, LV_PART_MAIN);
+  lv_obj_set_style_bg_color(bootBar, lv_color_hex(0x2563EB), LV_PART_INDICATOR);
+  lv_obj_set_style_bg_opa(bootBar, LV_OPA_COVER, LV_PART_INDICATOR);
+  lv_obj_set_style_radius(bootBar, 7, LV_PART_INDICATOR);
+
+  lv_obj_t *card = lv_obj_create(scrBoot);
+  lv_obj_set_size(card, 660, 266);
+  lv_obj_align(card, LV_ALIGN_TOP_MID, 0, 120);
+  lv_obj_set_style_bg_color(card, lv_color_hex(0x0F172A), 0);
+  lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_color(card, lv_color_hex(0x1E293B), 0);
+  lv_obj_set_style_border_width(card, 2, 0);
+  lv_obj_set_style_radius(card, 18, 0);
+  lv_obj_set_style_pad_all(card, 20, 0);
+  lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *lblCheckHead = lv_label_create(card);
+  lv_label_set_text(lblCheckHead, LV_SYMBOL_LIST "  Systemcheck");
+  lv_obj_set_style_text_font(lblCheckHead, &fb_font_de_16, 0);
+  lv_obj_set_style_text_color(lblCheckHead, lv_color_hex(0x94A3B8), 0);
+  lv_obj_set_pos(lblCheckHead, 0, 0);
+
+  static const char *rowTitles[4] = {
+    "System & Speicher",
+    "PN532 NFC-Reader",
+    "WLAN-Verbindung",
+    "ForgeBase-Server"
+  };
+
+  for (int i = 0; i < 4; i++) {
+    lv_coord_t ry = 32 + i * 42;
+
+    lv_obj_t *rowBg = lv_obj_create(card);
+    lv_obj_set_size(rowBg, 616, 36);
+    lv_obj_set_pos(rowBg, 0, ry);
+    lv_obj_set_style_bg_color(rowBg, lv_color_hex(0x131D33), 0);
+    lv_obj_set_style_border_width(rowBg, 0, 0);
+    lv_obj_set_style_radius(rowBg, 10, 0);
+    lv_obj_set_style_pad_hor(rowBg, 12, 0);
+    lv_obj_set_style_pad_ver(rowBg, 0, 0);
+    lv_obj_clear_flag(rowBg, LV_OBJ_FLAG_SCROLLABLE);
+
+    bootRowIcon[i] = lv_label_create(rowBg);
+    lv_label_set_text(bootRowIcon[i], LV_SYMBOL_REFRESH);
+    lv_obj_set_style_text_font(bootRowIcon[i], &fb_font_de_16, 0);
+    lv_obj_set_style_text_color(bootRowIcon[i], lv_color_hex(0x38BDF8), 0);
+    lv_obj_align(bootRowIcon[i], LV_ALIGN_LEFT_MID, 0, 0);
+
+    lv_obj_t *lName = lv_label_create(rowBg);
+    lv_label_set_text(lName, rowTitles[i]);
+    lv_obj_set_style_text_font(lName, &fb_font_de_14, 0);
+    lv_obj_set_style_text_color(lName, lv_color_hex(0xF8FAFC), 0);
+    lv_obj_align(lName, LV_ALIGN_LEFT_MID, 30, 0);
+
+    bootRowText[i] = lv_label_create(rowBg);
+    lv_label_set_text(bootRowText[i], "Prüfe...");
+    lv_label_set_long_mode(bootRowText[i], LV_LABEL_LONG_DOT);
+    lv_obj_set_width(bootRowText[i], 386);
+    lv_obj_set_style_text_align(bootRowText[i], LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_set_style_text_font(bootRowText[i], &fb_font_de_14, 0);
+    lv_obj_set_style_text_color(bootRowText[i], lv_color_hex(0x94A3B8), 0);
+    lv_obj_align(bootRowText[i], LV_ALIGN_RIGHT_MID, 0, 0);
+  }
+
+  bootDataSummaryLbl = lv_label_create(card);
+  lv_label_set_text(bootDataSummaryLbl, "Initialisiere Hintergrunddienste...");
+  lv_label_set_long_mode(bootDataSummaryLbl, LV_LABEL_LONG_DOT);
+  lv_obj_set_width(bootDataSummaryLbl, 616);
+  lv_obj_set_style_text_align(bootDataSummaryLbl, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_set_style_text_font(bootDataSummaryLbl, &fb_font_de_12, 0);
+  lv_obj_set_style_text_color(bootDataSummaryLbl, lv_color_hex(0x64748B), 0);
+  lv_obj_set_pos(bootDataSummaryLbl, 0, 206);
+
+  bootFooterLbl = lv_label_create(scrBoot);
+  lv_label_set_text(bootFooterLbl, "Systemcheck läuft...");
+  lv_obj_set_style_text_font(bootFooterLbl, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(bootFooterLbl, lv_color_hex(0x94A3B8), 0);
+  lv_obj_align(bootFooterLbl, LV_ALIGN_BOTTOM_LEFT, 70, -24);
+
+  bootBtnSkip = lv_btn_create(scrBoot);
+  lv_obj_set_size(bootBtnSkip, 160, 38);
+  lv_obj_align(bootBtnSkip, LV_ALIGN_BOTTOM_RIGHT, -70, -16);
+  lv_obj_set_style_bg_color(bootBtnSkip, lv_color_hex(0x1E293B), 0);
+  lv_obj_set_style_radius(bootBtnSkip, 10, 0);
+  lv_obj_t *lSkip = lv_label_create(bootBtnSkip);
+  lv_label_set_text(lSkip, "Überspringen  " LV_SYMBOL_RIGHT);
+  lv_obj_set_style_text_font(lSkip, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lSkip, lv_color_hex(0xE2E8F0), 0);
+  lv_obj_center(lSkip);
+  lv_obj_add_flag(bootBtnSkip, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_add_event_cb(bootBtnSkip, [](lv_event_t *) {
+    finishBootTransition();
+  }, LV_EVENT_CLICKED, nullptr);
+}
+
+void openBootScreen() {
+  activeScreen = SCR_BOOT;
+  bootStartedMs = millis();
+  bootFinishedAtMs = 0;
+  lv_scr_load(scrBoot);
+  updateBootScreenUI();
+}
+
+static void updateBootScreenUI() {
+  if (activeScreen != SCR_BOOT || !scrBoot) return;
+
+  uint32_t elapsed = millis() - bootStartedMs;
+
+  // Zeile 0: Hardware & Speicher (sofort gruen)
+  uint32_t psramMb = (uint32_t)((heap_caps_get_free_size(MALLOC_CAP_SPIRAM) + 524288UL) / 1048576UL);
+  uint32_t sramKb  = (uint32_t)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024UL);
+  setBootRowStatus(0, 1, "800x480 RGB  |  " + String(psramMb) + " MB PSRAM  |  " + String(sramKb) + " KB SRAM");
+
+  // Zeile 1: PN532 NFC-Reader live aus nfcState
+  bool nfcReady = false;
+  if (nfcState.mtx && xSemaphoreTake(nfcState.mtx, 0) == pdTRUE) {
+    nfcReady = nfcState.readerReady;
+    xSemaphoreGive(nfcState.mtx);
+  }
+  if (nfcReady) {
+    setBootRowStatus(1, 1, "Bereit (UART2, GPIO 43/44)");
+  } else if (elapsed > 2200UL) {
+    setBootRowStatus(1, 2, "Kein PN532 erkannt (optional)");
+  } else {
+    setBootRowStatus(1, 0, "Suche PN532 auf UART2...");
+  }
+
+  // Zeilen 2 & 3: WLAN, ForgeBase & Daten aus netState
+  bool checkDone = false;
+  uint8_t wifiSt = 0, beSt = 0, dataSt = 0;
+  String wifiTxt, beTxt, dataTxt;
+  if (netState.mtx && xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(20)) == pdTRUE) {
+    checkDone = netState.bootCheckDone;
+    wifiSt = netState.bootWifiState;
+    wifiTxt = netState.bootWifiText;
+    beSt = netState.bootBackendState;
+    beTxt = netState.bootBackendText;
+    dataSt = netState.bootDataState;
+    dataTxt = netState.bootDataText;
+    xSemaphoreGive(netState.mtx);
+  }
+
+  setBootRowStatus(2, wifiSt, wifiTxt);
+  setBootRowStatus(3, beSt, beTxt);
+  if (bootDataSummaryLbl) {
+    lv_label_set_text(bootDataSummaryLbl, dataTxt.c_str());
+  }
+
+  // Fortschrittsbalken berechnen
+  int pct = 20;
+  if (nfcReady || elapsed > 1200UL) pct += 15;
+  if (wifiSt != 0) pct += 25;
+  if (beSt != 0) pct += 20;
+  if (checkDone) pct = 100;
+  if (bootBar) {
+    lv_bar_set_value(bootBar, pct, LV_ANIM_OFF);
+    lv_obj_set_style_bg_color(
+      bootBar,
+      pct >= 100 ? lv_color_hex(0x10B981) : lv_color_hex(0x2563EB),
+      LV_PART_INDICATOR
+    );
+  }
+
+  // Nach 1,5 Sek. Ueberspringen-Button anzeigen
+  if (bootBtnSkip && elapsed >= 1500UL && lv_obj_has_flag(bootBtnSkip, LV_OBJ_FLAG_HIDDEN)) {
+    lv_obj_clear_flag(bootBtnSkip, LV_OBJ_FLAG_HIDDEN);
+  }
+
+  // Automatischer Uebergang nach Abschluss (mind. 1,5s sichtbar) oder nach Failsafe-Timeout (18s)
+  bool readyToProceed = (checkDone && elapsed >= 1500UL) || (elapsed >= 18000UL);
+  if (readyToProceed) {
+    if (bootFinishedAtMs == 0) {
+      bootFinishedAtMs = millis();
+      bool needsWizard = (!cfg.setupDone && (cfg.wifiSsid.length() == 0 || cfg.fbToken.length() == 0));
+      if (bootFooterLbl) {
+        lv_label_set_text(
+          bootFooterLbl,
+          needsWizard ? "Ersteinrichtung erforderlich – starte Assistent..." : "Systemcheck abgeschlossen – starte ForgeBase..."
+        );
+        lv_obj_set_style_text_color(
+          bootFooterLbl,
+          needsWizard ? lv_color_hex(0xFBBF24) : lv_color_hex(0x10B981),
+          0
+        );
+      }
+    } else if ((millis() - bootFinishedAtMs) >= 850UL) {
+      finishBootTransition();
+    }
+  }
+}
+
+// ============================================================
+// SCREEN 0b: ERSTEINRICHTUNGS-ASSISTENT (WIZARD, 4 SCHRITTE)
+// ============================================================
+static void applyWizardFieldsToConfig() {
+  if (wizTaSsid) cfg.wifiSsid = String(lv_textarea_get_text(wizTaSsid));
+  if (wizTaPass) cfg.wifiPass = String(lv_textarea_get_text(wizTaPass));
+  if (wizCbHiddenWifi) cfg.wifiHidden = lv_obj_has_state(wizCbHiddenWifi, LV_STATE_CHECKED);
+  if (wizTaHost) cfg.fbHost = String(lv_textarea_get_text(wizTaHost));
+  if (wizTaPort) {
+    int p = String(lv_textarea_get_text(wizTaPort)).toInt();
+    cfg.fbPort = (p > 0 && p <= 65535) ? (uint16_t)p : 8090;
+  }
+  cfg.wifiSsid.trim();
+  cfg.fbHost.trim();
+}
+
+static void syncConfigToWizardForm() {
+  if (wizDdTheme) lv_dropdown_set_selected(wizDdTheme, cfg.lightMode ? 1 : 0);
+  if (wizDdRotation) lv_dropdown_set_selected(wizDdRotation, cfg.rotate180 ? 1 : 0);
+  if (wizTaSsid) lv_textarea_set_text(wizTaSsid, cfg.wifiSsid.c_str());
+  if (wizTaPass) lv_textarea_set_text(wizTaPass, cfg.wifiPass.c_str());
+  if (wizCbHiddenWifi) {
+    if (cfg.wifiHidden) lv_obj_add_state(wizCbHiddenWifi, LV_STATE_CHECKED);
+    else lv_obj_clear_state(wizCbHiddenWifi, LV_STATE_CHECKED);
+  }
+  if (wizTaHost) lv_textarea_set_text(wizTaHost, cfg.fbHost.c_str());
+  if (wizTaPort) lv_textarea_set_text(wizTaPort, String(cfg.fbPort).c_str());
+  if (wizTaPairCode) lv_textarea_set_text(wizTaPairCode, "");
+
+  if (wizLblWifiStatus) {
+    if (WiFi.status() == WL_CONNECTED) {
+      lv_label_set_text(wizLblWifiStatus, (String(LV_SYMBOL_OK "  Verbunden: ") + WiFi.localIP().toString()).c_str());
+      lv_obj_set_style_text_color(wizLblWifiStatus, COL_GREEN, 0);
+    } else if (cfg.wifiSsid.length() > 0) {
+      lv_label_set_text(wizLblWifiStatus, "Tippe auf „WLAN verbinden & testen“.");
+      lv_obj_set_style_text_color(wizLblWifiStatus, COL_MUTED, 0);
+    } else {
+      lv_label_set_text(wizLblWifiStatus, "Wähle dein 2,4-GHz-WLAN aus oder tippe es ein.");
+      lv_obj_set_style_text_color(wizLblWifiStatus, COL_MUTED, 0);
+    }
+  }
+  if (wizLblPairStatus) {
+    if (cfg.fbToken.length() > 0) {
+      String nm = cfg.fbTerminalName.length() > 0 ? cfg.fbTerminalName : "ForgeBase Terminal";
+      lv_label_set_text(wizLblPairStatus, (String(LV_SYMBOL_OK "  Gekoppelt als: ") + nm).c_str());
+      lv_obj_set_style_text_color(wizLblPairStatus, COL_GREEN, 0);
+    } else {
+      lv_label_set_text(wizLblPairStatus, "Noch nicht gekoppelt – Server-IP & 6-stelligen Code eingeben.");
+      lv_obj_set_style_text_color(wizLblPairStatus, COL_AMBER, 0);
+    }
+  }
+}
+
+static void refreshWizardSummary() {
+  if (!wizLblSummary) return;
+  bool wifiOk = (WiFi.status() == WL_CONNECTED);
+  bool nfcReady = false;
+  if (nfcState.mtx && xSemaphoreTake(nfcState.mtx, pdMS_TO_TICKS(30)) == pdTRUE) {
+    nfcReady = nfcState.readerReady;
+    xSemaphoreGive(nfcState.mtx);
+  }
+
+  String sum;
+  sum += "WLAN:  ";
+  if (wifiOk) sum += cfg.wifiSsid + " (" + WiFi.localIP().toString() + ")\n";
+  else if (cfg.wifiSsid.length() > 0) sum += cfg.wifiSsid + " (noch nicht verbunden)\n";
+  else sum += "Noch nicht eingerichtet\n";
+
+  sum += "ForgeBase:  ";
+  if (cfg.fbToken.length() > 0) {
+    String nm = cfg.fbTerminalName.length() > 0 ? cfg.fbTerminalName : "Terminal";
+    sum += nm + " @ " + cfg.fbHost + ":" + String(cfg.fbPort) + "\n";
+  } else {
+    sum += cfg.fbHost + ":" + String(cfg.fbPort) + " (noch nicht gekoppelt)\n";
+  }
+
+  sum += "NFC-Reader:  ";
+  sum += nfcReady ? "PN532 bereit (UART2)\n" : "Nicht erkannt (optional)\n";
+
+  sum += "Anzeige:  ";
+  sum += cfg.lightMode ? "Hell-Modus" : "Dunkel-Modus";
+  sum += "  |  ";
+  sum += cfg.rotate180 ? "180° gedreht" : "Normal (0°)";
+
+  lv_label_set_text(wizLblSummary, sum.c_str());
+}
+
+static void showWizardStep(uint8_t step) {
+  if (step > 3) step = 3;
+  wizStep = step;
+
+  for (int i = 0; i < 4; i++) {
+    if (wizStepPanel[i]) {
+      if (i == (int)wizStep) lv_obj_clear_flag(wizStepPanel[i], LV_OBJ_FLAG_HIDDEN);
+      else lv_obj_add_flag(wizStepPanel[i], LV_OBJ_FLAG_HIDDEN);
+    }
+    if (wizStepBadge[i]) {
+      lv_color_t bg = COL_CARD;
+      lv_color_t border = COL_BORDER;
+      if (i < (int)wizStep)       { bg = colPillGreenBg(); border = COL_GREEN; }
+      else if (i == (int)wizStep) { bg = COL_BLUE;         border = COL_BLUE; }
+      lv_obj_set_style_bg_color(wizStepBadge[i], bg, 0);
+      lv_obj_set_style_border_color(wizStepBadge[i], border, 0);
+      lv_obj_t *lbl = lv_obj_get_child(wizStepBadge[i], 0);
+      if (lbl) {
+        lv_color_t tc = COL_MUTED;
+        if (i < (int)wizStep) tc = COL_GREEN;
+        else if (i == (int)wizStep) tc = COL_WHITE;
+        lv_obj_set_style_text_color(lbl, tc, 0);
+      }
+    }
+  }
+
+  if (wizLblBack) {
+    lv_label_set_text(wizLblBack, wizStep == 0 ? "Später einrichten" : (LV_SYMBOL_LEFT "  Zurück"));
+  }
+  if (wizBtnNext && wizLblNext) {
+    if (wizStep == 3) {
+      lv_obj_set_style_bg_color(wizBtnNext, COL_GREEN, 0);
+      lv_label_set_text(wizLblNext, LV_SYMBOL_OK "  Fertig & starten");
+      refreshWizardSummary();
+    } else {
+      lv_obj_set_style_bg_color(wizBtnNext, COL_BLUE, 0);
+      lv_label_set_text(wizLblNext, "Weiter  " LV_SYMBOL_RIGHT);
+    }
+  }
+}
+
+void buildWizardScreen() {
+  scrWizard = lv_obj_create(nullptr);
+  lv_obj_set_style_bg_color(scrWizard, COL_BG, 0);
+  lv_obj_set_style_bg_opa(scrWizard, LV_OPA_COVER, 0);
+  lv_obj_clear_flag(scrWizard, LV_OBJ_FLAG_SCROLLABLE);
+
+  // Header mit 4 Schritt-Pills
+  lv_obj_t *header = lv_obj_create(scrWizard);
+  lv_obj_set_size(header, SCREEN_W, 64);
+  lv_obj_align(header, LV_ALIGN_TOP_MID, 0, 0);
+  lv_obj_set_style_bg_color(header, COL_CARD_DARK, 0);
+  lv_obj_set_style_border_color(header, COL_BORDER, 0);
+  lv_obj_set_style_border_width(header, 1, 0);
+  lv_obj_set_style_border_side(header, LV_BORDER_SIDE_BOTTOM, 0);
+  lv_obj_set_style_radius(header, 0, 0);
+  lv_obj_set_style_pad_hor(header, 20, 0);
+  lv_obj_clear_flag(header, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *lblTitle = lv_label_create(header);
+  lv_label_set_text(lblTitle, "Ersteinrichtung");
+  lv_obj_set_style_text_font(lblTitle, &fb_font_de_20, 0);
+  lv_obj_set_style_text_color(lblTitle, COL_TEXT, 0);
+  lv_obj_align(lblTitle, LV_ALIGN_LEFT_MID, 0, 0);
+
+  static const char *stepLabels[4] = {"1. Anzeige", "2. WLAN", "3. ForgeBase", "4. Fertig"};
+  for (int i = 0; i < 4; i++) {
+    wizStepBadge[i] = lv_obj_create(header);
+    lv_obj_set_size(wizStepBadge[i], 116, 32);
+    lv_obj_align(wizStepBadge[i], LV_ALIGN_RIGHT_MID, -(3 - i) * 124, 0);
+    lv_obj_set_style_radius(wizStepBadge[i], 16, 0);
+    lv_obj_set_style_border_width(wizStepBadge[i], 1, 0);
+    lv_obj_set_style_pad_all(wizStepBadge[i], 0, 0);
+    lv_obj_clear_flag(wizStepBadge[i], LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *lS = lv_label_create(wizStepBadge[i]);
+    lv_label_set_text(lS, stepLabels[i]);
+    lv_obj_set_style_text_font(lS, &fb_font_de_12, 0);
+    lv_obj_center(lS);
+  }
+
+  // Hauptkarte fuer den jeweiligen Schritt
+  lv_obj_t *mainCard = lv_obj_create(scrWizard);
+  lv_obj_set_size(mainCard, 752, 326);
+  lv_obj_align(mainCard, LV_ALIGN_TOP_MID, 0, 76);
+  lv_obj_set_style_bg_color(mainCard, COL_CARD, 0);
+  lv_obj_set_style_border_color(mainCard, COL_BORDER, 0);
+  lv_obj_set_style_border_width(mainCard, 1, 0);
+  lv_obj_set_style_radius(mainCard, 18, 0);
+  lv_obj_set_style_pad_all(mainCard, 22, 0);
+  lv_obj_clear_flag(mainCard, LV_OBJ_FLAG_SCROLLABLE);
+
+  for (int i = 0; i < 4; i++) {
+    wizStepPanel[i] = lv_obj_create(mainCard);
+    lv_obj_set_size(wizStepPanel[i], 704, 278);
+    lv_obj_set_pos(wizStepPanel[i], 0, 0);
+    lv_obj_set_style_bg_opa(wizStepPanel[i], LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(wizStepPanel[i], 0, 0);
+    lv_obj_set_style_pad_all(wizStepPanel[i], 0, 0);
+    lv_obj_clear_flag(wizStepPanel[i], LV_OBJ_FLAG_SCROLLABLE);
+  }
+
+  // --- SCHRITT 1: WILLKOMMEN & ANZEIGE ---
+  lv_obj_t *p0 = wizStepPanel[0];
+  lv_obj_t *w0Head = lv_label_create(p0);
+  lv_label_set_text(w0Head, "Willkommen bei ForgeBase Display App v" TERMINAL_FW_VERSION);
+  lv_obj_set_style_text_font(w0Head, &fb_font_de_24, 0);
+  lv_obj_set_style_text_color(w0Head, COL_TEXT, 0);
+  lv_obj_set_pos(w0Head, 0, 4);
+
+  lv_obj_t *w0Sub = lv_label_create(p0);
+  lv_label_set_text(w0Sub,
+    "Dieser Assistent richtet dein 7-Zoll-Touch-Terminal in wenigen Schritten ein.\n"
+    "Wähle zuerst Design und Ausrichtung – danach verbinden wir WLAN & ForgeBase.");
+  lv_label_set_long_mode(w0Sub, LV_LABEL_LONG_WRAP);
+  lv_obj_set_width(w0Sub, 700);
+  lv_obj_set_style_text_font(w0Sub, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(w0Sub, COL_MUTED, 0);
+  lv_obj_set_pos(w0Sub, 0, 44);
+
+  lv_obj_t *lWTh = lv_label_create(p0);
+  lv_label_set_text(lWTh, "Design-Modus:");
+  lv_obj_set_style_text_font(lWTh, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lWTh, COL_MUTED, 0);
+  lv_obj_set_pos(lWTh, 0, 114);
+
+  wizDdTheme = lv_dropdown_create(p0);
+  lv_dropdown_set_options(wizDdTheme, "Dunkel (Dark Mode)\nHell (Light Mode)");
+  lv_obj_set_size(wizDdTheme, 326, 44);
+  lv_obj_set_pos(wizDdTheme, 0, 138);
+  lv_obj_add_event_cb(wizDdTheme, [](lv_event_t *e) {
+    bool wantLight = (lv_dropdown_get_selected(lv_event_get_target(e)) == 1);
+    if (wantLight != cfg.lightMode) {
+      cfg.lightMode = wantLight;
+      saveConfig();
+      pendingThemeRebuild = true;
+    }
+  }, LV_EVENT_VALUE_CHANGED, nullptr);
+
+  lv_obj_t *lWRot = lv_label_create(p0);
+  lv_label_set_text(lWRot, "Bildschirm-Ausrichtung:");
+  lv_obj_set_style_text_font(lWRot, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lWRot, COL_MUTED, 0);
+  lv_obj_set_pos(lWRot, 360, 114);
+
+  wizDdRotation = lv_dropdown_create(p0);
+  lv_dropdown_set_options(wizDdRotation, "Normal (0°)\nGedreht (180° / über Kopf)");
+  lv_obj_set_size(wizDdRotation, 340, 44);
+  lv_obj_set_pos(wizDdRotation, 360, 138);
+  lv_obj_add_event_cb(wizDdRotation, [](lv_event_t *e) {
+    bool wantRot = (lv_dropdown_get_selected(lv_event_get_target(e)) == 1);
+    cfg.rotate180 = wantRot;
+    saveConfig();
+    applyRotation180(cfg.rotate180);
+  }, LV_EVENT_VALUE_CHANGED, nullptr);
+
+  lv_obj_t *w0Hint = lv_label_create(p0);
+  lv_label_set_text(w0Hint, LV_SYMBOL_OK "  Änderungen an Design & 180°-Drehung werden sofort live angewendet.");
+  lv_obj_set_style_text_font(w0Hint, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(w0Hint, COL_GREEN, 0);
+  lv_obj_set_pos(w0Hint, 0, 214);
+
+  // --- SCHRITT 2: WLAN VERBINDEN ---
+  lv_obj_t *p1 = wizStepPanel[1];
+  wizTaSsid = createEditableField(p1, "WLAN-Name (SSID – zum Bearbeiten antippen)", "SSID eintippen oder scannen", 0, 0, 496, &META_SSID);
+
+  lv_obj_t *btnWizScan = lv_btn_create(p1);
+  lv_obj_set_size(btnWizScan, 184, 44);
+  lv_obj_set_pos(btnWizScan, 514, 22);
+  lv_obj_set_style_bg_color(btnWizScan, COL_BORDER, 0);
+  lv_obj_set_style_radius(btnWizScan, 10, 0);
+  lv_obj_t *lWSc = lv_label_create(btnWizScan);
+  lv_label_set_text(lWSc, LV_SYMBOL_REFRESH "  WLAN suchen");
+  lv_obj_set_style_text_color(lWSc, COL_TEXT, 0);
+  lv_obj_center(lWSc);
+  lv_obj_add_event_cb(btnWizScan, [](lv_event_t *) {
+    if (enqueueNetJob(NET_JOB_WIFI_SCAN, true)) {
+      if (wizLblWifiStatus) {
+        lv_label_set_text(wizLblWifiStatus, "Suche 2,4-GHz-WLANs...");
+        lv_obj_set_style_text_color(wizLblWifiStatus, COL_MUTED, 0);
+      }
+    }
+  }, LV_EVENT_CLICKED, nullptr);
+
+  wizTaPass = createEditableField(p1, "WLAN-Passwort (zum Bearbeiten antippen)", "Passwort eingeben", 0, 78, 496, &META_PASS);
+
+  lv_obj_t *cbWizShowPass = lv_checkbox_create(p1);
+  lv_checkbox_set_text(cbWizShowPass, "Anzeigen");
+  lv_obj_set_pos(cbWizShowPass, 516, 110);
+  lv_obj_add_event_cb(cbWizShowPass, [](lv_event_t *e) {
+    bool checked = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
+    if (wizTaPass) lv_textarea_set_password_mode(wizTaPass, !checked);
+  }, LV_EVENT_VALUE_CHANGED, nullptr);
+
+  wizCbHiddenWifi = lv_checkbox_create(p1);
+  lv_checkbox_set_text(wizCbHiddenWifi, "Unsichtbares WLAN (Hidden SSID)");
+  lv_obj_set_pos(wizCbHiddenWifi, 0, 158);
+
+  lv_obj_t *btnWizConn = lv_btn_create(p1);
+  lv_obj_set_size(btnWizConn, 260, 48);
+  lv_obj_set_pos(btnWizConn, 0, 206);
+  lv_obj_set_style_bg_color(btnWizConn, COL_BLUE, 0);
+  lv_obj_set_style_radius(btnWizConn, 10, 0);
+  lv_obj_t *lWC = lv_label_create(btnWizConn);
+  lv_label_set_text(lWC, LV_SYMBOL_WIFI "  WLAN verbinden");
+  lv_obj_set_style_text_color(lWC, COL_WHITE, 0);
+  lv_obj_center(lWC);
+  lv_obj_add_event_cb(btnWizConn, [](lv_event_t *) {
+    applyWizardFieldsToConfig();
+    saveConfig();
+    if (enqueueNetJob(NET_JOB_WIFI_CONNECT, true)) {
+      if (wizLblWifiStatus) {
+        lv_label_set_text(wizLblWifiStatus, cfg.wifiHidden ? "Suche unsichtbares WLAN..." : "Verbinde mit WLAN...");
+        lv_obj_set_style_text_color(wizLblWifiStatus, COL_MUTED, 0);
+      }
+    }
+  }, LV_EVENT_CLICKED, nullptr);
+
+  wizLblWifiStatus = lv_label_create(p1);
+  lv_obj_set_width(wizLblWifiStatus, 420);
+  lv_label_set_long_mode(wizLblWifiStatus, LV_LABEL_LONG_WRAP);
+  lv_label_set_text(wizLblWifiStatus, "Wähle dein 2,4-GHz-WLAN aus oder tippe es ein.");
+  lv_obj_set_style_text_font(wizLblWifiStatus, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(wizLblWifiStatus, COL_MUTED, 0);
+  lv_obj_set_pos(wizLblWifiStatus, 276, 214);
+
+  // --- SCHRITT 3: MIT FORGEBASE KOPPELN ---
+  lv_obj_t *p2 = wizStepPanel[2];
+  lv_obj_t *w2Hint = lv_label_create(p2);
+  lv_label_set_text(w2Hint, "Erstelle in ForgeBase unter Einstellungen -> Externe Terminals einen 6-stelligen Kopplungs-Code.");
+  lv_label_set_long_mode(w2Hint, LV_LABEL_LONG_WRAP);
+  lv_obj_set_width(w2Hint, 700);
+  lv_obj_set_style_text_font(w2Hint, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(w2Hint, COL_MUTED, 0);
+  lv_obj_set_pos(w2Hint, 0, 0);
+
+  wizTaHost = createEditableField(p2, "ForgeBase Server IP / Hostname", "z. B. 192.168.178.10", 0, 34, 480, &META_HOST);
+  wizTaPort = createEditableField(p2, "Port", "8090", 500, 34, 198, &META_PORT);
+
+  wizTaPairCode = createEditableField(p2, "6-stelliger Kopplungs-Code", "z. B. 482917", 0, 114, 320, &META_PAIR);
+
+  lv_obj_t *btnWizPair = lv_btn_create(p2);
+  lv_obj_set_size(btnWizPair, 230, 44);
+  lv_obj_set_pos(btnWizPair, 340, 136);
+  lv_obj_set_style_bg_color(btnWizPair, COL_GREEN, 0);
+  lv_obj_set_style_radius(btnWizPair, 10, 0);
+  lv_obj_t *lWP = lv_label_create(btnWizPair);
+  lv_label_set_text(lWP, LV_SYMBOL_OK "  Jetzt koppeln");
+  lv_obj_set_style_text_color(lWP, COL_WHITE, 0);
+  lv_obj_center(lWP);
+  lv_obj_add_event_cb(btnWizPair, [](lv_event_t *) {
+    applyWizardFieldsToConfig();
+    saveConfig();
+    String code = wizTaPairCode ? String(lv_textarea_get_text(wizTaPairCode)) : "";
+    if (enqueueNetJob(NET_JOB_PAIR_TERMINAL, true, code)) {
+      if (wizLblPairStatus) {
+        lv_label_set_text(wizLblPairStatus, "Kopple mit ForgeBase...");
+        lv_obj_set_style_text_color(wizLblPairStatus, COL_MUTED, 0);
+      }
+    }
+  }, LV_EVENT_CLICKED, nullptr);
+
+  wizLblPairStatus = lv_label_create(p2);
+  lv_obj_set_width(wizLblPairStatus, 696);
+  lv_label_set_long_mode(wizLblPairStatus, LV_LABEL_LONG_WRAP);
+  lv_label_set_text(wizLblPairStatus, "Noch nicht gekoppelt.");
+  lv_obj_set_style_text_font(wizLblPairStatus, &fb_font_de_16, 0);
+  lv_obj_set_style_text_color(wizLblPairStatus, COL_AMBER, 0);
+  lv_obj_set_pos(wizLblPairStatus, 0, 206);
+
+  // --- SCHRITT 4: FERTIG ---
+  lv_obj_t *p3 = wizStepPanel[3];
+  lv_obj_t *w3Head = lv_label_create(p3);
+  lv_label_set_text(w3Head, LV_SYMBOL_OK "  Einrichtung abgeschlossen!");
+  lv_obj_set_style_text_font(w3Head, &fb_font_de_24, 0);
+  lv_obj_set_style_text_color(w3Head, COL_GREEN, 0);
+  lv_obj_set_pos(w3Head, 0, 4);
+
+  lv_obj_t *sumBox = lv_obj_create(p3);
+  lv_obj_set_size(sumBox, 700, 174);
+  lv_obj_set_pos(sumBox, 0, 48);
+  lv_obj_set_style_bg_color(sumBox, COL_CARD_DARK, 0);
+  lv_obj_set_style_border_color(sumBox, COL_BORDER, 0);
+  lv_obj_set_style_border_width(sumBox, 1, 0);
+  lv_obj_set_style_radius(sumBox, 14, 0);
+  lv_obj_set_style_pad_all(sumBox, 18, 0);
+  lv_obj_clear_flag(sumBox, LV_OBJ_FLAG_SCROLLABLE);
+
+  wizLblSummary = lv_label_create(sumBox);
+  lv_obj_set_width(wizLblSummary, 660);
+  lv_label_set_long_mode(wizLblSummary, LV_LABEL_LONG_WRAP);
+  lv_label_set_text(wizLblSummary, "");
+  lv_obj_set_style_text_font(wizLblSummary, &fb_font_de_16, 0);
+  lv_obj_set_style_text_color(wizLblSummary, COL_TEXT, 0);
+  lv_obj_set_style_text_line_space(wizLblSummary, 8, 0);
+  lv_obj_set_pos(wizLblSummary, 0, 0);
+
+  lv_obj_t *w3Hint = lv_label_create(p3);
+  lv_label_set_text(w3Hint, "Alle Einstellungen kannst du jederzeit über die Kachel „Einstellungen“ anpassen.");
+  lv_obj_set_style_text_font(w3Hint, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(w3Hint, COL_MUTED, 0);
+  lv_obj_set_pos(w3Hint, 0, 238);
+
+  // Untere Navigationsleiste (Zurueck / Weiter / Starten)
+  wizBtnBack = lv_btn_create(scrWizard);
+  lv_obj_set_size(wizBtnBack, 210, 48);
+  lv_obj_align(wizBtnBack, LV_ALIGN_BOTTOM_LEFT, 24, -14);
+  lv_obj_set_style_bg_color(wizBtnBack, COL_BORDER, 0);
+  lv_obj_set_style_radius(wizBtnBack, 12, 0);
+  wizLblBack = lv_label_create(wizBtnBack);
+  lv_label_set_text(wizLblBack, "Später einrichten");
+  lv_obj_set_style_text_font(wizLblBack, &fb_font_de_16, 0);
+  lv_obj_set_style_text_color(wizLblBack, COL_TEXT, 0);
+  lv_obj_center(wizLblBack);
+  lv_obj_add_event_cb(wizBtnBack, [](lv_event_t *) {
+    closeInputEditor(false);
+    closeWifiScanModal();
+    if (wizStep == 0) {
+      cfg.setupDone = true;
+      saveConfig();
+      openHomeScreen();
+    } else {
+      applyWizardFieldsToConfig();
+      saveConfig();
+      showWizardStep(wizStep - 1);
+    }
+  }, LV_EVENT_CLICKED, nullptr);
+
+  wizBtnNext = lv_btn_create(scrWizard);
+  lv_obj_set_size(wizBtnNext, 230, 48);
+  lv_obj_align(wizBtnNext, LV_ALIGN_BOTTOM_RIGHT, -24, -14);
+  lv_obj_set_style_bg_color(wizBtnNext, COL_BLUE, 0);
+  lv_obj_set_style_radius(wizBtnNext, 12, 0);
+  wizLblNext = lv_label_create(wizBtnNext);
+  lv_label_set_text(wizLblNext, "Weiter  " LV_SYMBOL_RIGHT);
+  lv_obj_set_style_text_font(wizLblNext, &fb_font_de_16, 0);
+  lv_obj_set_style_text_color(wizLblNext, COL_WHITE, 0);
+  lv_obj_center(wizLblNext);
+  lv_obj_add_event_cb(wizBtnNext, [](lv_event_t *) {
+    closeInputEditor(false);
+    closeWifiScanModal();
+    applyWizardFieldsToConfig();
+    if (wizStep < 3) {
+      saveConfig();
+      showWizardStep(wizStep + 1);
+    } else {
+      cfg.setupDone = true;
+      saveConfig();
+      openHomeScreen();
+      if (cfg.wifiSsid.length() > 0 && cfg.fbToken.length() > 0) {
+        enqueueNetJob(NET_JOB_SILENT_RECONNECT, false);
+      }
+    }
+  }, LV_EVENT_CLICKED, nullptr);
+}
+
+void openWizardScreen(uint8_t step) {
+  activeScreen = SCR_WIZARD;
+  syncConfigToWizardForm();
+  showWizardStep(step);
+  lv_scr_load(scrWizard);
+}
+
+// ============================================================
 // NAVIGATION & UI-SYNC
 // ============================================================
 void openHomeScreen() {
@@ -4935,6 +5964,9 @@ void openHomeScreen() {
 
 void openDevicesScreen() {
   activeScreen = SCR_DEVICES;
+  if (ddDeviceSort) {
+    lv_dropdown_set_selected(ddDeviceSort, cfg.deviceSortMode <= 4 ? cfg.deviceSortMode : 0);
+  }
   lv_scr_load(scrDevices);
   renderDevicesListUI();
   lastDevicesAutoRefreshMs = millis();
@@ -5390,6 +6422,11 @@ static void initDimmerOverlay() {
 }
 
 static void rebuildAllScreensForTheme() {
+  ActiveScreenId prevScreen = activeScreen;
+  uint8_t prevWizStep = wizStep;
+
+  lv_obj_t *oldBoot     = scrBoot;
+  lv_obj_t *oldWizard   = scrWizard;
   lv_obj_t *oldHome     = scrHome;
   lv_obj_t *oldDevices  = scrDevices;
   lv_obj_t *oldDetail   = scrDeviceDetail;
@@ -5400,12 +6437,17 @@ static void rebuildAllScreensForTheme() {
   lv_obj_t *oldNfc      = scrNfc;
   lv_obj_t *oldSettings = scrSettings;
 
-  wifiScanModal = nullptr;
-  editorOverlay = nullptr;
+  closeWifiScanModal();
+  if (editorOverlay) {
+    lv_obj_del(editorOverlay);
+    editorOverlay = nullptr;
+  }
   unitModalOverlay = nullptr;
 
   applyLvglTheme();
 
+  buildBootScreen();
+  buildWizardScreen();
   buildHomeScreen();
   buildDevicesScreen();
   buildDeviceDetailScreen();
@@ -5416,14 +6458,20 @@ static void rebuildAllScreensForTheme() {
   buildNfcScreen();
   buildSettingsScreen();
 
-  openSettingsScreen(2);
-  if (lblSettingsStatus) {
-    lv_label_set_text(lblSettingsStatus, cfg.lightMode ? "Hell-Modus aktiviert." : "Dunkel-Modus aktiviert.");
-    lv_obj_set_style_text_color(lblSettingsStatus, COL_GREEN, 0);
+  if (prevScreen == SCR_WIZARD) {
+    openWizardScreen(prevWizStep);
+  } else {
+    openSettingsScreen(2);
+    if (lblSettingsStatus) {
+      lv_label_set_text(lblSettingsStatus, cfg.lightMode ? "Hell-Modus aktiviert." : "Dunkel-Modus aktiviert.");
+      lv_obj_set_style_text_color(lblSettingsStatus, COL_GREEN, 0);
+    }
   }
   updateHomeStatusUI();
   applyBrightnessOverlay(cfg.brightnessPct);
 
+  if (oldBoot)     lv_obj_del(oldBoot);
+  if (oldWizard)   lv_obj_del(oldWizard);
   if (oldHome)     lv_obj_del(oldHome);
   if (oldDevices)  lv_obj_del(oldDevices);
   if (oldDetail)   lv_obj_del(oldDetail);
@@ -5499,6 +6547,8 @@ void setup() {
   applyLvglTheme();
   initDimmerOverlay();
 
+  buildBootScreen();
+  buildWizardScreen();
   buildHomeScreen();
   buildDevicesScreen();
   buildDeviceDetailScreen();
@@ -5509,7 +6559,7 @@ void setup() {
   buildNfcScreen();
   buildSettingsScreen();
 
-  openHomeScreen();
+  openBootScreen();
   lastActivityMs = millis();
 
   // Nach sauberem Start OTA-Slot als gueltig markieren (verhindert automatischen Rollback)
@@ -5523,9 +6573,8 @@ void setup() {
   xTaskCreatePinnedToCore(netWorkerTask, "fb_net_worker", 16384, nullptr, 1, nullptr, 0);
   xTaskCreatePinnedToCore(nfcWorkerTask, "fb_nfc_worker", 6144, nullptr, 1, nullptr, 0);
 
-  if (cfg.wifiSsid.length() > 0) {
-    enqueueNetJob(NET_JOB_SILENT_RECONNECT, false);
-  }
+  // Live-Systemcheck beim Einschalten (WLAN, ForgeBase, Daten & ggf. Erst-Einrichtung)
+  enqueueNetJob(NET_JOB_BOOT_CHECK, false);
 }
 
 void loop() {
@@ -5624,11 +6673,31 @@ void loop() {
     cfg.fbTerminalName = pairedName;
     saveConfig();
     if (taPairCode) lv_textarea_set_text(taPairCode, "");
+    if (wizTaPairCode) lv_textarea_set_text(wizTaPairCode, "");
     refreshPairInfoLabel();
+    if (wizLblPairStatus) {
+      String nm = cfg.fbTerminalName.length() > 0 ? cfg.fbTerminalName : "ForgeBase Terminal";
+      lv_label_set_text(wizLblPairStatus, (String(LV_SYMBOL_OK "  Erfolgreich gekoppelt als: ") + nm).c_str());
+      lv_obj_set_style_text_color(wizLblPairStatus, COL_GREEN, 0);
+    }
+    if (activeScreen == SCR_WIZARD && wizStep == 3) {
+      refreshWizardSummary();
+    }
   }
-  if (hasSettingsUpdate && lblSettingsStatus) {
-    lv_label_set_text(lblSettingsStatus, settingsMsg.c_str());
-    lv_obj_set_style_text_color(lblSettingsStatus, toneToColor(settingsTone), 0);
+  if (hasSettingsUpdate) {
+    if (lblSettingsStatus) {
+      lv_label_set_text(lblSettingsStatus, settingsMsg.c_str());
+      lv_obj_set_style_text_color(lblSettingsStatus, toneToColor(settingsTone), 0);
+    }
+    if (activeScreen == SCR_WIZARD) {
+      if (wizStep == 1 && wizLblWifiStatus) {
+        lv_label_set_text(wizLblWifiStatus, settingsMsg.c_str());
+        lv_obj_set_style_text_color(wizLblWifiStatus, toneToColor(settingsTone), 0);
+      } else if (wizStep == 2 && wizLblPairStatus) {
+        lv_label_set_text(wizLblPairStatus, settingsMsg.c_str());
+        lv_obj_set_style_text_color(wizLblPairStatus, toneToColor(settingsTone), 0);
+      }
+    }
   }
   if (openScanPopup) {
     showWifiScanResultsModal(scanSsids, scanLabels);
@@ -5692,9 +6761,17 @@ void loop() {
   }
   if (needHomeRefresh) {
     updateHomeStatusUI();
+    if (activeScreen == SCR_BOOT) updateBootScreenUI();
   }
   if (needOtaRefresh) {
     updateOtaUI();
+  }
+
+  // Boot-Systemcheck waehrend Startphase alle 120 ms aktualisieren
+  static uint32_t lastBootTickMs = 0;
+  if (activeScreen == SCR_BOOT && (millis() - lastBootTickMs) >= 120) {
+    lastBootTickMs = millis();
+    updateBootScreenUI();
   }
 
   // NFC-Updates uebernehmen & Hintergrund-NFC-Jump ausloesen!
@@ -5713,11 +6790,13 @@ void loop() {
   if (nfcDirty) {
     lastActivityMs = millis();
     updateNfcUI();
+    if (activeScreen == SCR_BOOT) updateBootScreenUI();
   }
-  // Hintergrund-NFC-Lauschen: ueberall ausser in Einstellungen & NFC-Diagnose direkt ans Material springen!
+  // Hintergrund-NFC-Lauschen: ueberall ausser Boot, Assistent, Einstellungen & NFC-Diagnose direkt ans Material springen!
   if (curScanCount != lastHandledNfcScanCount) {
     lastHandledNfcScanCount = curScanCount;
-    if (activeScreen != SCR_SETTINGS && activeScreen != SCR_NFC &&
+    if (activeScreen != SCR_BOOT && activeScreen != SCR_WIZARD &&
+        activeScreen != SCR_SETTINGS && activeScreen != SCR_NFC &&
         cfg.fbToken.length() > 0 && scannedUid.length() > 0) {
       showNfcToast(LV_SYMBOL_WIFI "  NFC erkannt - lade Material...", COL_BLUE, 4000);
       enqueueNetJob(NET_JOB_NFC_LOOKUP, false, scannedUid);
@@ -5747,8 +6826,10 @@ void loop() {
 
   // Alle 15 Sekunden stilles WLAN-Auto-Heal, falls Verbindung im wachen Zustand abgebrochen ist
   bool otaOverlayActive = (otaOverlay && !lv_obj_has_flag(otaOverlay, LV_OBJ_FLAG_HIDDEN));
+  bool blockBgDuringBootOrWiz = (activeScreen == SCR_BOOT || activeScreen == SCR_WIZARD);
   static uint32_t lastWifiWatchdogMs = 0;
-  if (!screenIsSleeping && !otaOverlayActive && cfg.wifiSsid.length() > 0 && WiFi.status() != WL_CONNECTED) {
+  if (!screenIsSleeping && !otaOverlayActive && !blockBgDuringBootOrWiz &&
+      cfg.wifiSsid.length() > 0 && WiFi.status() != WL_CONNECTED) {
     if ((millis() - lastWifiWatchdogMs) >= 15000UL) {
       lastWifiWatchdogMs = millis();
       enqueueNetJob(NET_JOB_SILENT_RECONNECT, false);
@@ -5763,8 +6844,8 @@ void loop() {
     else if (activeScreen == SCR_NFC) updateNfcUI();
   }
 
-  // Automatisches Display-Standby (nicht waehrend aktivem OTA-Update!)
-  if (!screenIsSleeping && !otaOverlayActive && cfg.screenOffSec > 0) {
+  // Automatisches Display-Standby (nicht waehrend Boot-Check oder aktivem OTA-Update!)
+  if (!screenIsSleeping && !otaOverlayActive && activeScreen != SCR_BOOT && cfg.screenOffSec > 0) {
     if ((millis() - lastActivityMs) >= (uint32_t)cfg.screenOffSec * 1000UL) {
       enterScreenSleep();
     }
