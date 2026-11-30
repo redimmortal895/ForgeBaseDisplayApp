@@ -28,7 +28,7 @@
 #include "fb_fonts_de.h"
 #include "pn532_uart.h"
 
-#define TERMINAL_FW_VERSION "0.6.0"
+#define TERMINAL_FW_VERSION "0.6.1"
 
 // ============================================================
 // PERSISTENTE EINSTELLUNGEN (NVS / Preferences)
@@ -422,7 +422,10 @@ static lv_obj_t *scrNfcAssign = nullptr;
 static lv_obj_t *scrNfc = nullptr;
 static lv_obj_t *scrSettings = nullptr;
 
-// Home Header-Pills & Kachel-Untertitel
+// Home Header-Pills, Power-Button & Kachel-Untertitel
+static lv_obj_t *btnHomePower = nullptr;
+static lv_obj_t *powerModal = nullptr;
+static uint32_t pendingRestartAtMs = 0;
 static lv_obj_t *pillNfc = nullptr;
 static lv_obj_t *lblNfcBadge = nullptr;
 static lv_obj_t *pillWifi = nullptr;
@@ -2744,6 +2747,108 @@ static lv_obj_t *createAppTile(lv_obj_t *parent, lv_coord_t x, lv_coord_t y, lv_
   return tile;
 }
 
+static void closePowerModal() {
+  if (powerModal) {
+    lv_obj_del(powerModal);
+    powerModal = nullptr;
+  }
+}
+
+static void openPowerModal() {
+  closePowerModal();
+
+  powerModal = lv_obj_create(lv_layer_top());
+  lv_obj_set_size(powerModal, SCREEN_W, SCREEN_H);
+  lv_obj_set_pos(powerModal, 0, 0);
+  lv_obj_set_style_bg_color(powerModal, lv_color_hex(0x020617), 0);
+  lv_obj_set_style_bg_opa(powerModal, LV_OPA_80, 0);
+  lv_obj_set_style_border_width(powerModal, 0, 0);
+  lv_obj_set_style_radius(powerModal, 0, 0);
+  lv_obj_add_flag(powerModal, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_clear_flag(powerModal, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_move_foreground(powerModal);
+  lv_obj_add_event_cb(powerModal, [](lv_event_t *e) {
+    if (lv_event_get_target(e) == powerModal) closePowerModal();
+  }, LV_EVENT_CLICKED, nullptr);
+
+  lv_obj_t *box = lv_obj_create(powerModal);
+  lv_obj_set_size(box, 440, 294);
+  lv_obj_center(box);
+  lv_obj_set_style_bg_color(box, COL_CARD, 0);
+  lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_color(box, COL_BORDER, 0);
+  lv_obj_set_style_border_width(box, 2, 0);
+  lv_obj_set_style_radius(box, 20, 0);
+  lv_obj_set_style_pad_all(box, 22, 0);
+  lv_obj_clear_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *lHead = lv_label_create(box);
+  lv_label_set_text(lHead, LV_SYMBOL_POWER "  Energie & System");
+  lv_obj_set_style_text_font(lHead, &fb_font_de_20, 0);
+  lv_obj_set_style_text_color(lHead, COL_TEXT, 0);
+  lv_obj_align(lHead, LV_ALIGN_TOP_MID, 0, 0);
+
+  // Option 1: Display aus (Standby)
+  lv_obj_t *btnSleep = lv_btn_create(box);
+  lv_obj_set_size(btnSleep, 392, 62);
+  lv_obj_align(btnSleep, LV_ALIGN_TOP_MID, 0, 42);
+  lv_obj_set_style_bg_color(btnSleep, COL_BLUE, 0);
+  lv_obj_set_style_radius(btnSleep, 14, 0);
+  lv_obj_set_style_pad_hor(btnSleep, 16, 0);
+  lv_obj_t *lSl1 = lv_label_create(btnSleep);
+  lv_label_set_text(lSl1, LV_SYMBOL_EYE_CLOSE "  Display aus (Standby)");
+  lv_obj_set_style_text_font(lSl1, &fb_font_de_16, 0);
+  lv_obj_set_style_text_color(lSl1, COL_WHITE, 0);
+  lv_obj_align(lSl1, LV_ALIGN_TOP_LEFT, 0, 6);
+  lv_obj_t *lSl2 = lv_label_create(btnSleep);
+  lv_label_set_text(lSl2, "Sofort dunkel – ein Tipp aufs Display weckt es auf");
+  lv_obj_set_style_text_font(lSl2, &fb_font_de_12, 0);
+  lv_obj_set_style_text_color(lSl2, lv_color_hex(0xDBEAFE), 0);
+  lv_obj_align(lSl2, LV_ALIGN_BOTTOM_LEFT, 0, -6);
+  lv_obj_add_event_cb(btnSleep, [](lv_event_t *) {
+    closePowerModal();
+    enterScreenSleep();
+  }, LV_EVENT_CLICKED, nullptr);
+
+  // Option 2: Neu starten
+  lv_obj_t *btnReboot = lv_btn_create(box);
+  lv_obj_set_size(btnReboot, 392, 62);
+  lv_obj_align(btnReboot, LV_ALIGN_TOP_MID, 0, 118);
+  lv_obj_set_style_bg_color(btnReboot, lv_color_hex(0xD97706), 0);
+  lv_obj_set_style_radius(btnReboot, 14, 0);
+  lv_obj_set_style_pad_hor(btnReboot, 16, 0);
+  lv_obj_t *lRb1 = lv_label_create(btnReboot);
+  lv_label_set_text(lRb1, LV_SYMBOL_REFRESH "  Neu starten");
+  lv_obj_set_style_text_font(lRb1, &fb_font_de_16, 0);
+  lv_obj_set_style_text_color(lRb1, COL_WHITE, 0);
+  lv_obj_align(lRb1, LV_ALIGN_TOP_LEFT, 0, 6);
+  lv_obj_t *lRb2 = lv_label_create(btnReboot);
+  lv_label_set_text(lRb2, "Sauberer Neustart inkl. Systemcheck");
+  lv_obj_set_style_text_font(lRb2, &fb_font_de_12, 0);
+  lv_obj_set_style_text_color(lRb2, lv_color_hex(0xFEF3C7), 0);
+  lv_obj_align(lRb2, LV_ALIGN_BOTTOM_LEFT, 0, -6);
+  lv_obj_add_event_cb(btnReboot, [](lv_event_t *) {
+    closePowerModal();
+    showNfcToast(LV_SYMBOL_REFRESH "  Starte ForgeBase Display App neu...", COL_AMBER, 2000);
+    pendingRestartAtMs = millis() + 350UL;
+  }, LV_EVENT_CLICKED, nullptr);
+
+  // Abbrechen
+  lv_obj_t *btnCancel = lv_btn_create(box);
+  lv_obj_set_size(btnCancel, 392, 44);
+  lv_obj_align(btnCancel, LV_ALIGN_BOTTOM_MID, 0, 0);
+  lv_obj_set_style_bg_color(btnCancel, COL_BORDER, 0);
+  lv_obj_set_style_radius(btnCancel, 12, 0);
+  lv_obj_t *lCan = lv_label_create(btnCancel);
+  lv_label_set_text(lCan, "Abbrechen");
+  lv_obj_set_style_text_font(lCan, &fb_font_de_16, 0);
+  lv_obj_set_style_text_color(lCan, COL_TEXT, 0);
+  lv_obj_center(lCan);
+  lv_obj_add_event_cb(btnCancel, [](lv_event_t *) {
+    closePowerModal();
+  }, LV_EVENT_CLICKED, nullptr);
+}
+
 void buildHomeScreen() {
   scrHome = lv_obj_create(nullptr);
   lv_obj_set_style_bg_color(scrHome, COL_BG, 0);
@@ -2768,10 +2873,29 @@ void buildHomeScreen() {
   lv_obj_set_style_text_color(lblTitle, COL_TEXT, 0);
   lv_obj_align(lblTitle, LV_ALIGN_LEFT_MID, 0, 0);
 
-  // Status-Pills im Header (rechtsbuendig, sauber ohne Ueberlappung - Einstellungen sind unten als App-Kachel)
+  // Kompakter Power-Button oben rechts in der Kopfzeile (Standby / Neustart)
+  btnHomePower = lv_btn_create(header);
+  lv_obj_set_size(btnHomePower, 40, 40);
+  lv_obj_align(btnHomePower, LV_ALIGN_RIGHT_MID, 0, 0);
+  lv_obj_set_style_bg_color(btnHomePower, COL_CARD, 0);
+  lv_obj_set_style_bg_color(btnHomePower, COL_PRESSED, LV_STATE_PRESSED);
+  lv_obj_set_style_border_color(btnHomePower, COL_BORDER, 0);
+  lv_obj_set_style_border_width(btnHomePower, 1, 0);
+  lv_obj_set_style_radius(btnHomePower, LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_shadow_width(btnHomePower, 0, 0);
+  lv_obj_t *lPwr = lv_label_create(btnHomePower);
+  lv_label_set_text(lPwr, LV_SYMBOL_POWER);
+  lv_obj_set_style_text_font(lPwr, &fb_font_de_16, 0);
+  lv_obj_set_style_text_color(lPwr, COL_RED, 0);
+  lv_obj_center(lPwr);
+  lv_obj_add_event_cb(btnHomePower, [](lv_event_t *) {
+    openPowerModal();
+  }, LV_EVENT_CLICKED, nullptr);
+
+  // Status-Pills im Header (rechtsbuendig links neben Power-Button, sauber ohne Ueberlappung)
   pillBackend = lv_obj_create(header);
   lv_obj_set_size(pillBackend, LV_SIZE_CONTENT, 34);
-  lv_obj_align(pillBackend, LV_ALIGN_RIGHT_MID, 0, 0);
+  lv_obj_align_to(pillBackend, btnHomePower, LV_ALIGN_OUT_LEFT_MID, -12, 0);
   lv_obj_set_style_radius(pillBackend, 17, 0);
   lv_obj_set_style_border_width(pillBackend, 1, 0);
   lv_obj_set_style_pad_hor(pillBackend, 12, 0);
@@ -4685,6 +4809,7 @@ static void closeWifiScanModal() {
 }
 
 static void showWifiScanResultsModal(const std::vector<String> &ssids, const std::vector<String> &labels) {
+  closePowerModal();
   closeWifiScanModal();
   uiScannedSsids = ssids;
 
@@ -4743,7 +4868,8 @@ static void showWifiScanResultsModal(const std::vector<String> &ssids, const std
             if (cbHiddenWifi) lv_obj_clear_state(cbHiddenWifi, LV_STATE_CHECKED);
           }
         }
-        closeWifiScanModal();
+        closePowerModal();
+  closeWifiScanModal();
       }, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
     }
   }
@@ -4905,7 +5031,8 @@ void buildSettingsScreen() {
     LV_SYMBOL_SETTINGS "  Einstellungen",
     [](lv_event_t *) {
       closeInputEditor(false);
-      closeWifiScanModal();
+      closePowerModal();
+  closeWifiScanModal();
       openHomeScreen();
     }
   );
@@ -5906,7 +6033,8 @@ void buildWizardScreen() {
   lv_obj_center(wizLblBack);
   lv_obj_add_event_cb(wizBtnBack, [](lv_event_t *) {
     closeInputEditor(false);
-    closeWifiScanModal();
+    closePowerModal();
+  closeWifiScanModal();
     if (wizStep == 0) {
       cfg.setupDone = true;
       saveConfig();
@@ -5930,7 +6058,8 @@ void buildWizardScreen() {
   lv_obj_center(wizLblNext);
   lv_obj_add_event_cb(wizBtnNext, [](lv_event_t *) {
     closeInputEditor(false);
-    closeWifiScanModal();
+    closePowerModal();
+  closeWifiScanModal();
     applyWizardFieldsToConfig();
     if (wizStep < 3) {
       saveConfig();
@@ -6254,7 +6383,11 @@ void updateHomeStatusUI() {
     lv_obj_update_layout(pillBackend);
     lv_obj_update_layout(pillWifi);
     lv_obj_update_layout(pillNfc);
-    lv_obj_align(pillBackend, LV_ALIGN_RIGHT_MID, 0, 0);
+    if (btnHomePower) {
+      lv_obj_align_to(pillBackend, btnHomePower, LV_ALIGN_OUT_LEFT_MID, -12, 0);
+    } else {
+      lv_obj_align(pillBackend, LV_ALIGN_RIGHT_MID, 0, 0);
+    }
     lv_obj_align_to(pillWifi, pillBackend, LV_ALIGN_OUT_LEFT_MID, -10, 0);
     lv_obj_align_to(pillNfc, pillWifi, LV_ALIGN_OUT_LEFT_MID, -10, 0);
   }
@@ -6437,6 +6570,7 @@ static void rebuildAllScreensForTheme() {
   lv_obj_t *oldNfc      = scrNfc;
   lv_obj_t *oldSettings = scrSettings;
 
+  closePowerModal();
   closeWifiScanModal();
   if (editorOverlay) {
     lv_obj_del(editorOverlay);
@@ -6579,6 +6713,13 @@ void setup() {
 
 void loop() {
   lv_timer_handler();
+
+  if (pendingRestartAtMs != 0 && (int32_t)(millis() - pendingRestartAtMs) >= 0) {
+    pendingRestartAtMs = 0;
+    setBacklight(false);
+    delay(40);
+    ESP.restart();
+  }
 
   if (pendingThemeRebuild) {
     pendingThemeRebuild = false;
