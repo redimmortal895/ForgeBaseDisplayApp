@@ -17,6 +17,7 @@
 #include <HTTPClient.h>
 #include <Preferences.h>
 #include <Update.h>
+#include <esp_heap_caps.h>
 #include <esp_ota_ops.h>
 #include <esp_lcd_panel_rgb.h>
 #include <esp_wifi.h>
@@ -358,6 +359,7 @@ struct NetSharedState {
   // OTA-Update-Status
   bool otaDirty = false;
   bool otaBusy = false;
+  bool otaOverlayVisible = false;
   bool otaUpdateAvailable = false;
   int otaProgressPct = 0;
   String otaLatestVersion = "";
@@ -491,6 +493,11 @@ static lv_obj_t *lblOtaNotes = nullptr;
 static lv_obj_t *barOtaProgress = nullptr;
 static lv_obj_t *btnOtaCheck = nullptr;
 static lv_obj_t *btnOtaInstall = nullptr;
+static lv_obj_t *otaOverlay = nullptr;
+static lv_obj_t *otaOverlayTitle = nullptr;
+static lv_obj_t *otaOverlayBar = nullptr;
+static lv_obj_t *otaOverlayPct = nullptr;
+static lv_obj_t *otaOverlayMsg = nullptr;
 static uint8_t g_dimLevel = 12; // 0..12 (12 = 100%, Zero-Lag IRAM RGB565 Dimmer)
 static bool g_rotate180 = false;
 static bool pendingThemeRebuild = false;
@@ -1772,12 +1779,15 @@ static void workerUnitAction(const TerminalConfig &c, int unitId, const String &
   }
 }
 
-static void workerSetOtaStatus(const String &msg, StatusTone tone, int pct = -1, bool busy = false) {
+static void workerSetOtaStatus(const String &msg, StatusTone tone, int pct = -1, bool busy = false, int overlayMode = -1) {
+  // overlayMode: -1 = unveraendert, 0 = ausblenden, 1 = dunkles Vollbild-Overlay anzeigen
   if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
     netState.otaStatusText = msg;
     netState.otaTone = tone;
     if (pct >= 0) netState.otaProgressPct = pct;
     netState.otaBusy = busy;
+    if (overlayMode == 0) netState.otaOverlayVisible = false;
+    else if (overlayMode == 1) netState.otaOverlayVisible = true;
     netState.otaDirty = true;
     netState.dirty = true;
     xSemaphoreGive(netState.mtx);
@@ -1855,15 +1865,18 @@ static void workerOtaCheck(const TerminalConfig &c, bool silent = false) {
 
 static void workerOtaInstall(const TerminalConfig &c) {
   if (c.fbToken.length() == 0) {
-    workerSetOtaStatus("Terminal ist nicht gekoppelt.", TONE_RED, 0, false);
-    return;
-  }
-  if (!workerConnectWifi(c, false, false)) {
-    workerSetOtaStatus("Kein WLAN für Update verfügbar.", TONE_RED, 0, false);
+    workerSetOtaStatus("Terminal ist nicht gekoppelt.", TONE_RED, 0, false, 0);
     return;
   }
 
-  workerSetOtaStatus("Starte Firmware-Download von ForgeBase...", TONE_MUTED, 1, true);
+  // Dunklen Vollbild-Update-Bildschirm sofort einblenden (kein Flackern waehrend Download!)
+  workerSetOtaStatus("Verbinde mit WLAN & ForgeBase...", TONE_MUTED, 2, true, 1);
+
+  if (!workerConnectWifi(c, false, false)) {
+    workerSetOtaStatus("Kein WLAN für Update verfügbar.", TONE_RED, 0, false, 0);
+    return;
+  }
+
   WiFi.setSleep(false);
   esp_wifi_set_ps(WIFI_PS_NONE);
 
@@ -1872,131 +1885,182 @@ static void workerOtaInstall(const TerminalConfig &c) {
   HTTPClient http;
   http.useHTTP10(true);
   http.setReuse(false);
-  http.setConnectTimeout(8000);
+  http.setConnectTimeout(10000);
   http.setTimeout(30000);
 
   String url = buildForgeBaseUrl(c) + "/api/terminal/ota/download";
   if (!http.begin(client, url)) {
-    workerSetOtaStatus("Ungültige Download-URL.", TONE_RED, 0, false);
+    workerSetOtaStatus("Ungültige Download-URL.", TONE_RED, 0, false, 0);
     return;
   }
   http.addHeader("X-Terminal-Token", c.fbToken);
   http.addHeader("X-Terminal-Firmware", TERMINAL_FW_VERSION);
 
+  workerSetOtaStatus("Fordere Firmware-Datei von ForgeBase an...", TONE_MUTED, 4, true, 1);
   int code = http.GET();
   if (code != 200) {
     http.end();
     client.stop();
     workerSetOtaStatus(
       code < 0 ? workerDescribeHttpError(code) : ("Download fehlgeschlagen (HTTP " + String(code) + ")"),
-      TONE_RED, 0, false
+      TONE_RED, 0, false, 0
     );
     return;
   }
 
   int totalLen = http.getSize();
-  if (totalLen <= 65536) {
+  if (totalLen <= 65536 || totalLen > (4 * 1024 * 1024)) {
     http.end();
     client.stop();
-    workerSetOtaStatus("Ungültige Firmware-Größe (" + String(totalLen) + " Bytes).", TONE_RED, 0, false);
+    workerSetOtaStatus("Ungültige Firmware-Größe (" + String(totalLen) + " Bytes).", TONE_RED, 0, false, 0);
     return;
   }
 
-  if (!Update.begin((size_t)totalLen, U_FLASH)) {
-    String err = String(Update.errorString());
+  // =========================================================================
+  // PHASE 1 (5% -> 75%): Komplette Firmware in den 8 MB OPI-PSRAM laden!
+  // Keine Flash-Schreibvorgaenge waehrend des Downloads -> 0 % Display-Flackern
+  // und 100 % sicherer Download mit praezisem Ladebalken vor dem Flashen.
+  // =========================================================================
+  uint8_t *psramBuf = (uint8_t *)heap_caps_malloc((size_t)totalLen, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!psramBuf) {
     http.end();
     client.stop();
-    workerSetOtaStatus("OTA-Start fehlgeschlagen: " + err + " (OTA-Partition geflasht?)", TONE_RED, 0, false);
+    workerSetOtaStatus("Zu wenig PSRAM für Firmware-Puffer (" + String(totalLen / 1024) + " KB).", TONE_RED, 0, false, 0);
     return;
   }
-
-  // Kurzer Hinweis, danach Backlight waehrend Flash-Schreibvorgaengen aus (kein RGB-Flackern!)
-  workerSetOtaStatus("Flashe Update – Display schaltet kurz ab & startet neu...", TONE_MUTED, 5, true);
-  vTaskDelay(pdMS_TO_TICKS(700));
-  setBacklight(false);
 
   WiFiClient *stream = http.getStreamPtr();
-  uint8_t *chunkBuf = (uint8_t *)malloc(4096);
-  if (!chunkBuf) {
-    Update.abort();
-    http.end();
-    client.stop();
-    setBacklight(true);
-    resyncRgbDisplay();
-    workerSetOtaStatus("Zu wenig Speicher für Download-Puffer.", TONE_RED, 0, false);
-    return;
-  }
-
-  size_t written = 0;
-  int lastReportedPct = -1;
+  size_t got = 0;
+  int lastReportedPct = 4;
   uint32_t lastReadMs = millis();
 
-  while (written < (size_t)totalLen) {
+  workerSetOtaStatus("Lade Firmware herunter... 0 / " + String(totalLen / 1024) + " KB", TONE_MUTED, 5, true, 1);
+
+  while (got < (size_t)totalLen) {
     size_t avail = stream->available();
     if (avail > 0) {
       size_t toRead = avail > 4096 ? 4096 : avail;
-      size_t remain = (size_t)totalLen - written;
+      size_t remain = (size_t)totalLen - got;
       if (toRead > remain) toRead = remain;
-      int n = stream->readBytes(chunkBuf, toRead);
+      int n = stream->readBytes(psramBuf + got, toRead);
       if (n > 0) {
         lastReadMs = millis();
-        size_t w = Update.write(chunkBuf, (size_t)n);
-        if (w != (size_t)n) {
-          String err = String(Update.errorString());
-          free(chunkBuf);
-          Update.abort();
-          http.end();
-          client.stop();
-          setBacklight(true);
-          resyncRgbDisplay();
-          workerSetOtaStatus("Flash-Schreibfehler: " + err, TONE_RED, 0, false);
-          return;
-        }
-        written += w;
-        int pct = (int)((written * 100ULL) / (size_t)totalLen);
-        if (pct >= lastReportedPct + 5 || pct == 100) {
-          lastReportedPct = pct;
+        got += (size_t)n;
+        int dlPct = (int)((got * 100ULL) / (size_t)totalLen);
+        int uiPct = 5 + (dlPct * 70) / 100; // 5..75 %
+        if (uiPct >= lastReportedPct + 2 || got == (size_t)totalLen) {
+          lastReportedPct = uiPct;
           workerSetOtaStatus(
-            "Installiere Update... " + String(pct) + " % (" + String(written / 1024) + " / " + String(totalLen / 1024) + " KB)",
-            TONE_MUTED, pct, true
+            "Lade Firmware herunter... " + String(got / 1024) + " / " + String(totalLen / 1024) + " KB",
+            TONE_MUTED, uiPct, true, 1
           );
         }
-        // Nach jedem 4-KB-Block kurz abgeben -> fuettert Core-0 Task-Watchdog zuverlaessig!
         vTaskDelay(1);
       }
     } else {
       if (!client.connected() && !stream->available()) {
         break;
       }
-      if ((millis() - lastReadMs) > 20000UL) {
+      if ((millis() - lastReadMs) > 25000UL) {
         break;
       }
       vTaskDelay(pdMS_TO_TICKS(5));
     }
   }
 
-  free(chunkBuf);
   http.end();
   client.stop();
 
-  if (written != (size_t)totalLen) {
-    Update.abort();
+  if (got != (size_t)totalLen) {
+    heap_caps_free(psramBuf);
+    workerSetOtaStatus(
+      "Download abgebrochen (" + String(got / 1024) + " / " + String(totalLen / 1024) + " KB).",
+      TONE_RED, 0, false, 0
+    );
+    return;
+  }
+
+  // ESP32-Firmware-Magic-Byte (0xE9) pruefen, bevor der Flash ueberhaupt angefasst wird
+  if (psramBuf[0] != 0xE9) {
+    heap_caps_free(psramBuf);
+    workerSetOtaStatus("Ungültige Firmware-Datei (ESP32-Header fehlerhaft).", TONE_RED, 0, false, 0);
+    return;
+  }
+
+  // =========================================================================
+  // PHASE 2 (75% -> 100%): Flash-Schreiben ueber 4 KB internen SRAM-Puffer!
+  // Display-Backlight wird fuer die ~3-4 Sek. Flash-Schreibphase abgeschaltet
+  // (verhindert jegliches RGB-Flackern), danach gruener 100%-Screen & Neustart.
+  // =========================================================================
+  workerSetOtaStatus("Download geprüft – schreibe in Flash (Display kurz dunkel)...", TONE_MUTED, 78, true, 1);
+  vTaskDelay(pdMS_TO_TICKS(500));
+
+  uint8_t *sramChunk = (uint8_t *)heap_caps_malloc(4096, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!sramChunk) {
+    heap_caps_free(psramBuf);
+    workerSetOtaStatus("Zu wenig interner SRAM für Flash-Puffer.", TONE_RED, 0, false, 0);
+    return;
+  }
+
+  setBacklight(false);
+  vTaskDelay(pdMS_TO_TICKS(40));
+
+  if (!Update.begin((size_t)totalLen, U_FLASH)) {
+    String err = String(Update.errorString());
+    heap_caps_free(sramChunk);
+    heap_caps_free(psramBuf);
     setBacklight(true);
     resyncRgbDisplay();
-    workerSetOtaStatus("Download abgebrochen (" + String(written / 1024) + " / " + String(totalLen / 1024) + " KB).", TONE_RED, 0, false);
+    workerSetOtaStatus("OTA-Start fehlgeschlagen: " + err + " (OTA-Partition?)", TONE_RED, 0, false, 0);
+    return;
+  }
+
+  size_t written = 0;
+  bool writeFailed = false;
+  String writeErr = "";
+
+  while (written < (size_t)totalLen) {
+    size_t n = (size_t)totalLen - written;
+    if (n > 4096) n = 4096;
+    // Niemals direkt aus PSRAM in Update.write() flashen -> ueber internen SRAM kopieren!
+    memcpy(sramChunk, psramBuf + written, n);
+    size_t w = Update.write(sramChunk, n);
+    if (w != n) {
+      writeFailed = true;
+      writeErr = String(Update.errorString());
+      break;
+    }
+    written += w;
+    // Nach jedem 4-KB-Block kurz abgeben -> fuettert Core-0 Task-Watchdog zuverlaessig!
+    vTaskDelay(1);
+  }
+
+  heap_caps_free(sramChunk);
+  heap_caps_free(psramBuf);
+
+  if (writeFailed) {
+    Update.abort();
+    resyncRgbDisplay();
+    vTaskDelay(pdMS_TO_TICKS(40));
+    setBacklight(true);
+    workerSetOtaStatus("Flash-Schreibfehler: " + writeErr, TONE_RED, 0, false, 0);
     return;
   }
 
   if (!Update.end(true) || !Update.isFinished()) {
     String err = String(Update.errorString());
-    setBacklight(true);
     resyncRgbDisplay();
-    workerSetOtaStatus("OTA-Abschluss fehlgeschlagen: " + err, TONE_RED, 0, false);
+    vTaskDelay(pdMS_TO_TICKS(40));
+    setBacklight(true);
+    workerSetOtaStatus("OTA-Abschluss fehlgeschlagen: " + err, TONE_RED, 0, false, 0);
     return;
   }
 
-  workerSetOtaStatus("Update erfolgreich installiert! Starte neu...", TONE_GREEN, 100, true);
-  vTaskDelay(pdMS_TO_TICKS(500));
+  workerSetOtaStatus("Update erfolgreich installiert! Starte neu...", TONE_GREEN, 100, true, 1);
+  resyncRgbDisplay();
+  vTaskDelay(pdMS_TO_TICKS(80));
+  setBacklight(true);
+  vTaskDelay(pdMS_TO_TICKS(900));
   ESP.restart();
 }
 
@@ -5171,14 +5235,80 @@ static void applyLvglTheme() {
   lv_disp_set_theme(disp, th);
 }
 
+static void ensureOtaOverlay() {
+  if (otaOverlay) return;
+  otaOverlay = lv_obj_create(lv_layer_top());
+  lv_obj_set_size(otaOverlay, SCREEN_W, SCREEN_H);
+  lv_obj_align(otaOverlay, LV_ALIGN_CENTER, 0, 0);
+  lv_obj_set_style_bg_color(otaOverlay, lv_color_hex(0x050810), 0);
+  lv_obj_set_style_bg_opa(otaOverlay, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_width(otaOverlay, 0, 0);
+  lv_obj_set_style_radius(otaOverlay, 0, 0);
+  lv_obj_set_style_pad_all(otaOverlay, 0, 0);
+  lv_obj_add_flag(otaOverlay, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_clear_flag(otaOverlay, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *card = lv_obj_create(otaOverlay);
+  lv_obj_set_size(card, 640, 290);
+  lv_obj_center(card);
+  lv_obj_set_style_bg_color(card, lv_color_hex(0x0F172A), 0);
+  lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_color(card, lv_color_hex(0x1E293B), 0);
+  lv_obj_set_style_border_width(card, 2, 0);
+  lv_obj_set_style_radius(card, 20, 0);
+  lv_obj_set_style_pad_all(card, 28, 0);
+  lv_obj_set_style_pad_row(card, 16, 0);
+  lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_flex_align(card, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+  otaOverlayTitle = lv_label_create(card);
+  lv_label_set_text(otaOverlayTitle, LV_SYMBOL_DOWNLOAD "  Firmware-Update");
+  lv_obj_set_style_text_font(otaOverlayTitle, &fb_font_de_24, 0);
+  lv_obj_set_style_text_color(otaOverlayTitle, lv_color_hex(0xF8FAFC), 0);
+
+  otaOverlayPct = lv_label_create(card);
+  lv_label_set_text(otaOverlayPct, "0 %");
+  lv_obj_set_style_text_font(otaOverlayPct, &fb_font_de_28, 0);
+  lv_obj_set_style_text_color(otaOverlayPct, lv_color_hex(0x38BDF8), 0);
+
+  otaOverlayBar = lv_bar_create(card);
+  lv_obj_set_size(otaOverlayBar, 560, 22);
+  lv_bar_set_range(otaOverlayBar, 0, 100);
+  lv_bar_set_value(otaOverlayBar, 0, LV_ANIM_OFF);
+  lv_obj_set_style_bg_color(otaOverlayBar, lv_color_hex(0x1E293B), LV_PART_MAIN);
+  lv_obj_set_style_bg_opa(otaOverlayBar, LV_OPA_COVER, LV_PART_MAIN);
+  lv_obj_set_style_radius(otaOverlayBar, 11, LV_PART_MAIN);
+  lv_obj_set_style_bg_color(otaOverlayBar, lv_color_hex(0x2563EB), LV_PART_INDICATOR);
+  lv_obj_set_style_bg_opa(otaOverlayBar, LV_OPA_COVER, LV_PART_INDICATOR);
+  lv_obj_set_style_radius(otaOverlayBar, 11, LV_PART_INDICATOR);
+
+  otaOverlayMsg = lv_label_create(card);
+  lv_obj_set_width(otaOverlayMsg, 560);
+  lv_label_set_long_mode(otaOverlayMsg, LV_LABEL_LONG_WRAP);
+  lv_obj_set_style_text_align(otaOverlayMsg, LV_TEXT_ALIGN_CENTER, 0);
+  lv_label_set_text(otaOverlayMsg, "Bereite Update vor...");
+  lv_obj_set_style_text_font(otaOverlayMsg, &fb_font_de_16, 0);
+  lv_obj_set_style_text_color(otaOverlayMsg, lv_color_hex(0x94A3B8), 0);
+
+  lv_obj_t *lblWarn = lv_label_create(card);
+  lv_label_set_text(lblWarn, LV_SYMBOL_WARNING "  Bitte Stromversorgung nicht trennen");
+  lv_obj_set_style_text_font(lblWarn, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lblWarn, lv_color_hex(0x64748B), 0);
+
+  lv_obj_add_flag(otaOverlay, LV_OBJ_FLAG_HIDDEN);
+}
+
 static void updateOtaUI() {
   bool busy = false;
+  bool overlayVisible = false;
   bool avail = false;
   int pct = 0;
   String latest, notes, stText;
   StatusTone stTone = TONE_MUTED;
   if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
     busy = netState.otaBusy;
+    overlayVisible = netState.otaOverlayVisible;
     avail = netState.otaUpdateAvailable;
     pct = netState.otaProgressPct;
     latest = netState.otaLatestVersion;
@@ -5210,6 +5340,47 @@ static void updateOtaUI() {
   if (btnOtaInstall) {
     if (!busy && avail) lv_obj_clear_state(btnOtaInstall, LV_STATE_DISABLED);
     else lv_obj_add_state(btnOtaInstall, LV_STATE_DISABLED);
+  }
+
+  // Dunklen Vollbild-Update-Screen mit Ladebalken steuern
+  if (overlayVisible) {
+    ensureOtaOverlay();
+    lastActivityMs = millis();
+    if (otaOverlayTitle) {
+      String title = latest.length() > 0
+        ? (String(LV_SYMBOL_DOWNLOAD "  Update auf v") + latest)
+        : String(LV_SYMBOL_DOWNLOAD "  Firmware-Update");
+      lv_label_set_text(otaOverlayTitle, title.c_str());
+    }
+    if (otaOverlayPct) {
+      String pStr = String(pct) + " %";
+      lv_label_set_text(otaOverlayPct, pStr.c_str());
+      lv_obj_set_style_text_color(
+        otaOverlayPct,
+        pct >= 100 ? lv_color_hex(0x10B981) : lv_color_hex(0x38BDF8),
+        0
+      );
+    }
+    if (otaOverlayBar) {
+      lv_bar_set_value(otaOverlayBar, pct, LV_ANIM_OFF);
+      lv_obj_set_style_bg_color(
+        otaOverlayBar,
+        pct >= 100 ? lv_color_hex(0x10B981) : lv_color_hex(0x2563EB),
+        LV_PART_INDICATOR
+      );
+    }
+    if (otaOverlayMsg) {
+      lv_label_set_text(otaOverlayMsg, stText.c_str());
+      lv_color_t msgCol = lv_color_hex(0xCBD5E1);
+      if (stTone == TONE_GREEN) msgCol = lv_color_hex(0x10B981);
+      else if (stTone == TONE_RED) msgCol = lv_color_hex(0xF87171);
+      else if (stTone == TONE_AMBER) msgCol = lv_color_hex(0xFBBF24);
+      lv_obj_set_style_text_color(otaOverlayMsg, msgCol, 0);
+    }
+    lv_obj_clear_flag(otaOverlay, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(otaOverlay);
+  } else if (otaOverlay) {
+    lv_obj_add_flag(otaOverlay, LV_OBJ_FLAG_HIDDEN);
   }
 }
 
@@ -5575,8 +5746,9 @@ void loop() {
   }
 
   // Alle 15 Sekunden stilles WLAN-Auto-Heal, falls Verbindung im wachen Zustand abgebrochen ist
+  bool otaOverlayActive = (otaOverlay && !lv_obj_has_flag(otaOverlay, LV_OBJ_FLAG_HIDDEN));
   static uint32_t lastWifiWatchdogMs = 0;
-  if (!screenIsSleeping && cfg.wifiSsid.length() > 0 && WiFi.status() != WL_CONNECTED) {
+  if (!screenIsSleeping && !otaOverlayActive && cfg.wifiSsid.length() > 0 && WiFi.status() != WL_CONNECTED) {
     if ((millis() - lastWifiWatchdogMs) >= 15000UL) {
       lastWifiWatchdogMs = millis();
       enqueueNetJob(NET_JOB_SILENT_RECONNECT, false);
@@ -5585,14 +5757,14 @@ void loop() {
 
   // Alle 2 Sekunden Status-Pills aktualisieren
   static uint32_t lastUiRefresh = 0;
-  if (!screenIsSleeping && (millis() - lastUiRefresh) >= 2000) {
+  if (!screenIsSleeping && !otaOverlayActive && (millis() - lastUiRefresh) >= 2000) {
     lastUiRefresh = millis();
     if (activeScreen == SCR_HOME) updateHomeStatusUI();
     else if (activeScreen == SCR_NFC) updateNfcUI();
   }
 
-  // Automatisches Display-Standby
-  if (!screenIsSleeping && cfg.screenOffSec > 0) {
+  // Automatisches Display-Standby (nicht waehrend aktivem OTA-Update!)
+  if (!screenIsSleeping && !otaOverlayActive && cfg.screenOffSec > 0) {
     if ((millis() - lastActivityMs) >= (uint32_t)cfg.screenOffSec * 1000UL) {
       enterScreenSleep();
     }
