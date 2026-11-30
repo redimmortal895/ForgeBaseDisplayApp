@@ -28,7 +28,7 @@
 #include "fb_fonts_de.h"
 #include "pn532_uart.h"
 
-#define TERMINAL_FW_VERSION "0.6.1"
+#define TERMINAL_FW_VERSION "0.6.2"
 
 // ============================================================
 // PERSISTENTE EINSTELLUNGEN (NVS / Preferences)
@@ -222,6 +222,45 @@ struct TerminalUnitDetail {
   int nozzleMax = 0;
   int bedTemp = 0;
   bool canWrite = false;
+  int dryTemp = 0;
+  float dryTimeHours = 0.0f;
+  String dryRecSource;
+  String lastDriedLabel;
+  bool isDrying = false;
+  int dryingTempC = 0;
+  int dryingDurationMin = 0;
+  int dryingElapsedSec = 0;
+  int dryingRemainingSec = 0;
+  int dryingProgressPct = 0;
+  bool dryingOverdue = false;
+  String dryingStartedLabel;
+  String dryingEndsLabel;
+  String dryingRemainingLabel;
+  uint32_t dryingFetchedAtMs = 0;
+};
+
+struct TerminalDryingRow {
+  int unitId = 0;
+  int materialId = 0;
+  String unitNumber;
+  String label;
+  String materialName;
+  String brand;
+  String categoryName;
+  String colorHex;
+  String storageLocation;
+  int dryTemp = 0;
+  float dryTimeHours = 0.0f;
+  int dryingTempC = 0;
+  int dryingDurationMin = 0;
+  int dryingElapsedSec = 0;
+  int dryingRemainingSec = 0;
+  int dryingProgressPct = 0;
+  bool dryingOverdue = false;
+  String dryingStartedLabel;
+  String dryingEndsLabel;
+  String dryingRemainingLabel;
+  uint32_t fetchedAtMs = 0;
 };
 
 struct TerminalFreeUnitRow {
@@ -276,6 +315,7 @@ enum NetJobType : uint8_t {
   NET_JOB_FETCH_DEVICES,
   NET_JOB_FETCH_DEVICE_DETAIL,
   NET_JOB_FETCH_MATERIALS,
+  NET_JOB_FETCH_DRYING,
   NET_JOB_FETCH_MATERIAL_UNITS,
   NET_JOB_FETCH_UNIT_DETAIL,
   NET_JOB_NFC_LOOKUP,
@@ -300,6 +340,7 @@ struct NetSharedState {
   bool devicesReady = false;
   bool deviceDetailReady = false;
   bool materialsReady = false;
+  bool dryingReady = false;
   bool materialUnitsReady = false;
   bool unitDetailReady = false;
   bool nfcLookupReady = false;
@@ -340,7 +381,13 @@ struct NetSharedState {
   std::vector<TerminalMaterialSummary> materials;
   int materialsTotalCount = 0;
   int materialsLowCount = 0;
+  int materialsDryingCount = 0;
   uint32_t materialsUpdatedMs = 0;
+
+  String dryingError = "";
+  std::vector<TerminalDryingRow> dryingItems;
+  int dryingOverdueCount = 0;
+  uint32_t dryingUpdatedMs = 0;
 
   String materialUnitsError = "";
   TerminalMaterialUnitsView materialUnits;
@@ -437,13 +484,32 @@ static lv_obj_t *lblTileMaterialSub = nullptr;
 static lv_obj_t *lblTileNfcSub = nullptr;
 static lv_obj_t *lblHomeFooter = nullptr;
 
+enum MaterialFilterMode : uint8_t {
+  MAT_FILTER_ALL = 0,
+  MAT_FILTER_LOW = 1,
+  MAT_FILTER_DRYING = 2
+};
+
 // Material-, Spulen- & NFC-Zuweisung UI
 static lv_obj_t *lblMaterialsStatus = nullptr;
 static lv_obj_t *contMaterialsList = nullptr;
 static lv_obj_t *btnMatFilterAll = nullptr;
 static lv_obj_t *btnMatFilterLow = nullptr;
-static bool materialsLowOnly = false;
+static lv_obj_t *btnMatFilterDrying = nullptr;
+static MaterialFilterMode materialFilterMode = MAT_FILTER_ALL;
 static std::vector<TerminalMaterialSummary> uiMaterials;
+static std::vector<TerminalDryingRow> uiDryingItems;
+static std::vector<lv_obj_t *> dryingCardRemainLbls;
+static std::vector<lv_obj_t *> dryingCardBars;
+
+// Live-Trocknungs-Elemente auf Spulen-Detail & Modal
+static lv_obj_t *unitDryingCountdownLbl = nullptr;
+static lv_obj_t *unitDryingBar = nullptr;
+static int dryingModalDurMin = 240;
+static int dryingModalTempC = 55;
+static lv_obj_t *dryingModalDurLbl = nullptr;
+static lv_obj_t *dryingModalTempLbl = nullptr;
+static lv_obj_t *dryingModalStartBtnLbl = nullptr;
 
 static lv_obj_t *lblMatUnitsTitle = nullptr;
 static lv_obj_t *contMatUnitsList = nullptr;
@@ -1530,10 +1596,25 @@ static TerminalUnitDetail parseUnitDetailFromJson(JsonObject obj) {
   u.assignedDeviceId   = obj["assigned_device_id"] | 0;
   u.assignedDeviceName = obj["assigned_device_name"] | "";
   u.assignedHeadCode   = obj["assigned_head_code"] | "";
-  u.nozzleMin          = obj["nozzle_temp_min"] | 0;
-  u.nozzleMax          = obj["nozzle_temp_max"] | 0;
-  u.bedTemp            = obj["bed_temp"] | 0;
-  u.canWrite           = obj["can_write"] | false;
+  u.nozzleMin            = obj["nozzle_temp_min"] | 0;
+  u.nozzleMax            = obj["nozzle_temp_max"] | 0;
+  u.bedTemp              = obj["bed_temp"] | 0;
+  u.canWrite             = obj["can_write"] | false;
+  u.dryTemp              = obj["dry_temp"] | 0;
+  u.dryTimeHours         = obj["dry_time_hours"] | 0.0f;
+  u.dryRecSource         = obj["dry_rec_source"] | "";
+  u.lastDriedLabel       = obj["last_dried_label"] | "";
+  u.isDrying             = obj["is_drying"] | false;
+  u.dryingTempC          = obj["drying_temp_c"] | 0;
+  u.dryingDurationMin    = obj["drying_duration_min"] | 0;
+  u.dryingElapsedSec     = obj["drying_elapsed_sec"] | 0;
+  u.dryingRemainingSec   = obj["drying_remaining_sec"] | 0;
+  u.dryingProgressPct    = obj["drying_progress_pct"] | 0;
+  u.dryingOverdue        = obj["drying_overdue"] | false;
+  u.dryingStartedLabel   = obj["drying_started_label"] | "";
+  u.dryingEndsLabel      = obj["drying_ends_label"] | "";
+  u.dryingRemainingLabel = obj["drying_remaining_label"] | "";
+  u.dryingFetchedAtMs    = millis();
   return u;
 }
 
@@ -1592,12 +1673,85 @@ static void workerFetchMaterials(const TerminalConfig &c, bool lowOnly) {
 
   if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
     netState.materials = list;
-    netState.materialsTotalCount = doc["total_count"] | (int)list.size();
-    netState.materialsLowCount   = doc["low_count"] | 0;
+    netState.materialsTotalCount  = doc["total_count"] | (int)list.size();
+    netState.materialsLowCount    = doc["low_count"] | 0;
+    netState.materialsDryingCount = doc["drying_count"] | 0;
     netState.materialsError = "";
     netState.materialsUpdatedMs = millis();
     netState.lastBackendOk = true;
     netState.materialsReady = true;
+    netState.dirty = true;
+    xSemaphoreGive(netState.mtx);
+  }
+}
+
+static void workerFetchDrying(const TerminalConfig &c) {
+  auto fail = [&](const String &errMsg) {
+    if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+      netState.dryingError = errMsg;
+      netState.dryingReady = true;
+      netState.dirty = true;
+      xSemaphoreGive(netState.mtx);
+    }
+  };
+
+  if (c.fbToken.length() == 0) { fail("NOT_PAIRED"); return; }
+  if (!workerConnectWifi(c, false, false)) { fail("Kein WLAN - bitte Einstellungen prüfen."); return; }
+
+  int code = -1;
+  String body;
+  if (!workerHttpRequest(c, false, buildForgeBaseUrl(c) + "/api/terminal/drying", c.fbToken, "", code, body, 10000)) {
+    fail("Ungültige Server-URL."); return;
+  }
+
+  if (code != 200) {
+    if (code == 403) { fail("Freigabe 'Materialbestand lesen' nicht aktiviert."); return; }
+    fail(code < 0 ? workerDescribeHttpError(code) : ("Fehler HTTP " + String(code)));
+    return;
+  }
+
+  JsonDocument doc;
+  if (deserializeJson(doc, body) != DeserializationError::Ok) {
+    fail("JSON-Fehler bei Trocknungsliste."); return;
+  }
+
+  uint32_t nowMs = millis();
+  std::vector<TerminalDryingRow> list;
+  JsonArray arr = doc["items"].as<JsonArray>();
+  for (JsonObject o : arr) {
+    TerminalDryingRow r;
+    r.unitId               = o["unit_id"] | 0;
+    r.materialId           = o["material_id"] | 0;
+    r.unitNumber           = o["unit_number"] | "#1";
+    r.label                = o["label"] | "";
+    r.materialName         = o["material_name"] | "";
+    r.brand                = o["brand"] | "";
+    r.categoryName         = o["category_name"] | "";
+    r.colorHex             = o["color_hex"] | "";
+    r.storageLocation      = o["storage_location"] | "";
+    r.dryTemp              = o["dry_temp"] | 0;
+    r.dryTimeHours         = o["dry_time_hours"] | 0.0f;
+    r.dryingTempC          = o["drying_temp_c"] | 0;
+    r.dryingDurationMin    = o["drying_duration_min"] | 0;
+    r.dryingElapsedSec     = o["drying_elapsed_sec"] | 0;
+    r.dryingRemainingSec   = o["drying_remaining_sec"] | 0;
+    r.dryingProgressPct    = o["drying_progress_pct"] | 0;
+    r.dryingOverdue        = o["drying_overdue"] | false;
+    r.dryingStartedLabel   = o["drying_started_label"] | "";
+    r.dryingEndsLabel      = o["drying_ends_label"] | "";
+    r.dryingRemainingLabel = o["drying_remaining_label"] | "";
+    r.fetchedAtMs          = nowMs;
+    list.push_back(r);
+  }
+
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+    netState.dryingItems = list;
+    netState.materialsDryingCount = doc["count"] | (int)list.size();
+    netState.dryingOverdueCount = doc["overdue_count"] | 0;
+    netState.dryingError = "";
+    netState.dryingUpdatedMs = nowMs;
+    netState.lastBackendOk = true;
+    netState.dryingReady = true;
     netState.dirty = true;
     xSemaphoreGive(netState.mtx);
   }
@@ -2296,6 +2450,9 @@ static void netWorkerTask(void *pvParameters) {
         break;
       case NET_JOB_FETCH_MATERIALS:
         workerFetchMaterials(c, devId != 0);
+        break;
+      case NET_JOB_FETCH_DRYING:
+        workerFetchDrying(c);
         break;
       case NET_JOB_FETCH_MATERIAL_UNITS:
         workerFetchMaterialUnits(c, devId);
@@ -3635,16 +3792,95 @@ void renderDeviceDetailUI() {
 }
 
 // ============================================================
-// SCREEN 4: MATERIAL-BESTANDSLISTE (ALLE / KNAPP)
+// TROCKNUNGS-TIMER HILFSFUNKTIONEN (LIVE-COUNTDOWN AUF DISPLAY)
+// ============================================================
+static int calcLiveRemainingSec(int baseRemSec, uint32_t fetchedAtMs) {
+  if (baseRemSec <= 0) return 0;
+  uint32_t elapsed = (millis() - fetchedAtMs) / 1000UL;
+  if ((uint32_t)baseRemSec <= elapsed) return 0;
+  return baseRemSec - (int)elapsed;
+}
+
+static int calcLiveDryingPct(int totalMin, int baseRemSec, uint32_t fetchedAtMs) {
+  int rem = calcLiveRemainingSec(baseRemSec, fetchedAtMs);
+  if (rem <= 0) return 100;
+  int totalSec = totalMin > 0 ? totalMin * 60 : 14400;
+  if (rem >= totalSec) return 0;
+  int pct = ((totalSec - rem) * 100) / totalSec;
+  if (pct < 0) pct = 0;
+  if (pct > 99) pct = 99;
+  return pct;
+}
+
+static String formatDryingDuration(int remSec) {
+  if (remSec <= 0) return "FERTIG!";
+  int h = remSec / 3600;
+  int m = (remSec % 3600) / 60;
+  int s = remSec % 60;
+  if (h > 0) {
+    return String(h) + "h " + (m < 10 ? "0" : "") + String(m) + "m";
+  }
+  return String(m) + "m " + (s < 10 ? "0" : "") + String(s) + "s";
+}
+
+static String formatDurationMinLabel(int mins) {
+  int h = mins / 60;
+  int m = mins % 60;
+  if (m == 0) return String(h) + ",0 Std.";
+  if (m == 30) return String(h) + ",5 Std.";
+  return String(h) + "h " + String(m) + "m";
+}
+
+static void tickLiveDryingCountdowns() {
+  // 1. Aktive Trocknung auf Spulen-Detailseite jede Sekunde aktualisieren
+  if (activeScreen == SCR_UNIT_DETAIL && uiUnitDetail.valid && uiUnitDetail.isDrying) {
+    int rem = calcLiveRemainingSec(uiUnitDetail.dryingRemainingSec, uiUnitDetail.dryingFetchedAtMs);
+    int pct = calcLiveDryingPct(uiUnitDetail.dryingDurationMin, uiUnitDetail.dryingRemainingSec, uiUnitDetail.dryingFetchedAtMs);
+    if (unitDryingCountdownLbl) {
+      String txt = rem <= 0 ? "Trocknung FERTIG!" : ("Noch " + formatDryingDuration(rem));
+      lv_label_set_text(unitDryingCountdownLbl, txt.c_str());
+      lv_obj_set_style_text_color(unitDryingCountdownLbl, rem <= 0 ? COL_GREEN : COL_AMBER, 0);
+    }
+    if (unitDryingBar) {
+      lv_bar_set_value(unitDryingBar, pct, LV_ANIM_OFF);
+      lv_obj_set_style_bg_color(unitDryingBar, rem <= 0 ? COL_GREEN : COL_AMBER, LV_PART_INDICATOR);
+    }
+  }
+
+  // 2. Aktive Trocknungs-Karten in Material -> "Trocknet" jede Sekunde aktualisieren
+  if (activeScreen == SCR_MATERIALS && materialFilterMode == MAT_FILTER_DRYING) {
+    size_t cnt = uiDryingItems.size();
+    for (size_t i = 0; i < cnt; i++) {
+      const auto &item = uiDryingItems[i];
+      int rem = calcLiveRemainingSec(item.dryingRemainingSec, item.fetchedAtMs);
+      int pct = calcLiveDryingPct(item.dryingDurationMin, item.dryingRemainingSec, item.fetchedAtMs);
+      if (i < dryingCardRemainLbls.size() && dryingCardRemainLbls[i]) {
+        String txt = formatDryingDuration(rem);
+        lv_label_set_text(dryingCardRemainLbls[i], txt.c_str());
+        lv_obj_set_style_text_color(dryingCardRemainLbls[i], rem <= 0 ? COL_GREEN : COL_AMBER, 0);
+      }
+      if (i < dryingCardBars.size() && dryingCardBars[i]) {
+        lv_bar_set_value(dryingCardBars[i], pct, LV_ANIM_OFF);
+        lv_obj_set_style_bg_color(dryingCardBars[i], rem <= 0 ? COL_GREEN : COL_AMBER, LV_PART_INDICATOR);
+      }
+    }
+  }
+}
+
+// ============================================================
+// SCREEN 4: MATERIAL-BESTANDSLISTE (ALLE / KNAPP / TROCKNET)
 // ============================================================
 static void updateMaterialFilterButtons() {
-  if (!btnMatFilterAll || !btnMatFilterLow) return;
-  lv_obj_set_style_bg_color(btnMatFilterAll, materialsLowOnly ? COL_BORDER : COL_PURPLE, 0);
-  lv_obj_set_style_bg_color(btnMatFilterLow, materialsLowOnly ? COL_AMBER : COL_BORDER, 0);
+  if (!btnMatFilterAll || !btnMatFilterLow || !btnMatFilterDrying) return;
+  lv_obj_set_style_bg_color(btnMatFilterAll,    materialFilterMode == MAT_FILTER_ALL    ? COL_PURPLE : COL_BORDER, 0);
+  lv_obj_set_style_bg_color(btnMatFilterLow,    materialFilterMode == MAT_FILTER_LOW    ? COL_AMBER  : COL_BORDER, 0);
+  lv_obj_set_style_bg_color(btnMatFilterDrying, materialFilterMode == MAT_FILTER_DRYING ? COL_AMBER  : COL_BORDER, 0);
   lv_obj_t *lA = lv_obj_get_child(btnMatFilterAll, 0);
   lv_obj_t *lL = lv_obj_get_child(btnMatFilterLow, 0);
-  if (lA) lv_obj_set_style_text_color(lA, materialsLowOnly ? COL_TEXT : COL_WHITE, 0);
-  if (lL) lv_obj_set_style_text_color(lL, materialsLowOnly ? COL_WHITE : COL_TEXT, 0);
+  lv_obj_t *lD = lv_obj_get_child(btnMatFilterDrying, 0);
+  if (lA) lv_obj_set_style_text_color(lA, materialFilterMode == MAT_FILTER_ALL    ? COL_WHITE : COL_TEXT, 0);
+  if (lL) lv_obj_set_style_text_color(lL, materialFilterMode == MAT_FILTER_LOW    ? COL_WHITE : COL_TEXT, 0);
+  if (lD) lv_obj_set_style_text_color(lD, materialFilterMode == MAT_FILTER_DRYING ? COL_WHITE : COL_TEXT, 0);
 }
 
 void buildMaterialsScreen() {
@@ -3659,62 +3895,85 @@ void buildMaterialsScreen() {
     [](lv_event_t *) { openHomeScreen(); }
   );
 
-  // Schnellfilter: Alle | Knapp
+  // Schnellfilter: Alle | Knapp | Trocknet
   btnMatFilterAll = lv_btn_create(header);
-  lv_obj_set_size(btnMatFilterAll, 84, 38);
-  lv_obj_align(btnMatFilterAll, LV_ALIGN_LEFT_MID, 250, 0);
+  lv_obj_set_size(btnMatFilterAll, 70, 38);
+  lv_obj_align(btnMatFilterAll, LV_ALIGN_LEFT_MID, 224, 0);
   lv_obj_set_style_radius(btnMatFilterAll, 10, 0);
   lv_obj_t *lFA = lv_label_create(btnMatFilterAll);
   lv_label_set_text(lFA, "Alle");
   lv_obj_set_style_text_font(lFA, &fb_font_de_14, 0);
   lv_obj_center(lFA);
   lv_obj_add_event_cb(btnMatFilterAll, [](lv_event_t *) {
-    if (materialsLowOnly) {
-      materialsLowOnly = false;
+    if (materialFilterMode != MAT_FILTER_ALL) {
+      materialFilterMode = MAT_FILTER_ALL;
       updateMaterialFilterButtons();
+      renderMaterialsListUI();
       enqueueNetJob(NET_JOB_FETCH_MATERIALS, false, "", 0);
     }
   }, LV_EVENT_CLICKED, nullptr);
 
   btnMatFilterLow = lv_btn_create(header);
-  lv_obj_set_size(btnMatFilterLow, 98, 38);
-  lv_obj_align(btnMatFilterLow, LV_ALIGN_LEFT_MID, 344, 0);
+  lv_obj_set_size(btnMatFilterLow, 102, 38);
+  lv_obj_align(btnMatFilterLow, LV_ALIGN_LEFT_MID, 302, 0);
   lv_obj_set_style_radius(btnMatFilterLow, 10, 0);
   lv_obj_t *lFL = lv_label_create(btnMatFilterLow);
   lv_label_set_text(lFL, "Knapp");
   lv_obj_set_style_text_font(lFL, &fb_font_de_14, 0);
   lv_obj_center(lFL);
   lv_obj_add_event_cb(btnMatFilterLow, [](lv_event_t *) {
-    if (!materialsLowOnly) {
-      materialsLowOnly = true;
+    if (materialFilterMode != MAT_FILTER_LOW) {
+      materialFilterMode = MAT_FILTER_LOW;
       updateMaterialFilterButtons();
+      renderMaterialsListUI();
       enqueueNetJob(NET_JOB_FETCH_MATERIALS, false, "", 1);
+    }
+  }, LV_EVENT_CLICKED, nullptr);
+
+  btnMatFilterDrying = lv_btn_create(header);
+  lv_obj_set_size(btnMatFilterDrying, 134, 38);
+  lv_obj_align(btnMatFilterDrying, LV_ALIGN_LEFT_MID, 412, 0);
+  lv_obj_set_style_radius(btnMatFilterDrying, 10, 0);
+  lv_obj_t *lFD = lv_label_create(btnMatFilterDrying);
+  lv_label_set_text(lFD, LV_SYMBOL_CHARGE " Trocknet");
+  lv_obj_set_style_text_font(lFD, &fb_font_de_14, 0);
+  lv_obj_center(lFD);
+  lv_obj_add_event_cb(btnMatFilterDrying, [](lv_event_t *) {
+    if (materialFilterMode != MAT_FILTER_DRYING) {
+      materialFilterMode = MAT_FILTER_DRYING;
+      updateMaterialFilterButtons();
+      renderMaterialsListUI();
+      enqueueNetJob(NET_JOB_FETCH_DRYING, false);
     }
   }, LV_EVENT_CLICKED, nullptr);
 
   updateMaterialFilterButtons();
 
   lv_obj_t *btnRef = lv_btn_create(header);
-  lv_obj_set_size(btnRef, 146, 38);
+  lv_obj_set_size(btnRef, 132, 38);
   lv_obj_align(btnRef, LV_ALIGN_RIGHT_MID, 0, 0);
   lv_obj_set_style_bg_color(btnRef, COL_PURPLE, 0);
   lv_obj_set_style_radius(btnRef, 10, 0);
   lv_obj_t *lRef = lv_label_create(btnRef);
-  lv_label_set_text(lRef, LV_SYMBOL_REFRESH "  Aktualisieren");
+  lv_label_set_text(lRef, LV_SYMBOL_REFRESH "  Neu laden");
   lv_obj_set_style_text_font(lRef, &fb_font_de_14, 0);
   lv_obj_set_style_text_color(lRef, COL_WHITE, 0);
   lv_obj_center(lRef);
   lv_obj_add_event_cb(btnRef, [](lv_event_t *) {
-    if (enqueueNetJob(NET_JOB_FETCH_MATERIALS, false, "", materialsLowOnly ? 1 : 0)) {
-      if (lblMaterialsStatus) lv_label_set_text(lblMaterialsStatus, "Lade...");
+    bool ok = false;
+    if (materialFilterMode == MAT_FILTER_DRYING) {
+      ok = enqueueNetJob(NET_JOB_FETCH_DRYING, false);
+    } else {
+      ok = enqueueNetJob(NET_JOB_FETCH_MATERIALS, false, "", materialFilterMode == MAT_FILTER_LOW ? 1 : 0);
     }
+    if (ok && lblMaterialsStatus) lv_label_set_text(lblMaterialsStatus, "Lade...");
   }, LV_EVENT_CLICKED, nullptr);
 
   lblMaterialsStatus = lv_label_create(header);
-  lv_label_set_text(lblMaterialsStatus, "NFC aktiv");
-  lv_obj_set_style_text_font(lblMaterialsStatus, &fb_font_de_14, 0);
+  lv_label_set_text(lblMaterialsStatus, "");
+  lv_obj_set_style_text_font(lblMaterialsStatus, &fb_font_de_12, 0);
   lv_obj_set_style_text_color(lblMaterialsStatus, COL_MUTED, 0);
-  lv_obj_align_to(lblMaterialsStatus, btnRef, LV_ALIGN_OUT_LEFT_MID, -14, 0);
+  lv_obj_align_to(lblMaterialsStatus, btnRef, LV_ALIGN_OUT_LEFT_MID, -10, 0);
 
   contMaterialsList = lv_obj_create(scrMaterials);
   lv_obj_set_size(contMaterialsList, SCREEN_W - 24, SCREEN_H - 74);
@@ -3731,33 +3990,207 @@ void buildMaterialsScreen() {
 void renderMaterialsListUI() {
   if (!contMaterialsList) return;
   lv_obj_clean(contMaterialsList);
+  dryingCardRemainLbls.clear();
+  dryingCardBars.clear();
   updateMaterialFilterButtons();
 
-  String err;
+  String err, dryErr;
   std::vector<TerminalMaterialSummary> list;
-  uint32_t updatedMs = 0;
-  int lowCnt = 0;
+  std::vector<TerminalDryingRow> dryList;
+  uint32_t updatedMs = 0, dryUpdatedMs = 0;
+  int lowCnt = 0, dryCnt = 0;
 
   if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
     err = netState.materialsError;
     list = netState.materials;
     updatedMs = netState.materialsUpdatedMs;
     lowCnt = netState.materialsLowCount;
+    dryCnt = netState.materialsDryingCount;
+    dryErr = netState.dryingError;
+    dryList = netState.dryingItems;
+    dryUpdatedMs = netState.dryingUpdatedMs;
     xSemaphoreGive(netState.mtx);
   }
 
-  if (lblMaterialsStatus) {
-    String s = err.length() > 0 ? "Fehler" : (String(list.size()) + " Artikel");
-    lv_label_set_text(lblMaterialsStatus, s.c_str());
-    lv_obj_set_style_text_color(lblMaterialsStatus, err.length() > 0 ? COL_RED : COL_MUTED, 0);
-    lv_obj_align(lblMaterialsStatus, LV_ALIGN_RIGHT_MID, -162, 0);
-  }
   if (btnMatFilterLow) {
     lv_obj_t *lL = lv_obj_get_child(btnMatFilterLow, 0);
     if (lL) {
       String txt = lowCnt > 0 ? ("Knapp (" + String(lowCnt) + ")") : "Knapp";
       lv_label_set_text(lL, txt.c_str());
     }
+  }
+  if (btnMatFilterDrying) {
+    lv_obj_t *lD = lv_obj_get_child(btnMatFilterDrying, 0);
+    if (lD) {
+      String txt = dryCnt > 0 ? (String(LV_SYMBOL_CHARGE " Trocknet (") + String(dryCnt) + ")") : String(LV_SYMBOL_CHARGE " Trocknet");
+      lv_label_set_text(lD, txt.c_str());
+    }
+    if (materialFilterMode != MAT_FILTER_DRYING) {
+      lv_obj_set_style_border_color(btnMatFilterDrying, dryCnt > 0 ? COL_AMBER : COL_BORDER, 0);
+      lv_obj_set_style_border_width(btnMatFilterDrying, dryCnt > 0 ? 2 : 0, 0);
+    } else {
+      lv_obj_set_style_border_width(btnMatFilterDrying, 0, 0);
+    }
+  }
+
+  // --- ANSICHT: AKTIV TROCKNENDE SPULEN MIT LIVE-COUNTDOWN ---
+  if (materialFilterMode == MAT_FILTER_DRYING) {
+    if (lblMaterialsStatus) {
+      String s = dryErr.length() > 0 ? "Fehler" : (String(dryList.size()) + " aktiv");
+      lv_label_set_text(lblMaterialsStatus, s.c_str());
+      lv_obj_set_style_text_color(lblMaterialsStatus, dryErr.length() > 0 ? COL_RED : COL_AMBER, 0);
+      lv_obj_align(lblMaterialsStatus, LV_ALIGN_RIGHT_MID, -142, 0);
+    }
+
+    if (dryErr == "NOT_PAIRED") {
+      lv_obj_t *box = createStyledCard(contMaterialsList, 744, 140);
+      lv_obj_t *l1 = lv_label_create(box);
+      lv_label_set_text(l1, "Terminal noch nicht gekoppelt - bitte unter Einstellungen -> ForgeBase koppeln.");
+      lv_obj_set_style_text_color(l1, COL_AMBER, 0);
+      lv_obj_center(l1);
+      return;
+    }
+    if (dryErr.length() > 0) {
+      lv_obj_t *box = createStyledCard(contMaterialsList, 744, 100);
+      lv_obj_t *l1 = lv_label_create(box);
+      lv_label_set_text(l1, dryErr.c_str());
+      lv_obj_set_style_text_color(l1, COL_RED, 0);
+      lv_obj_center(l1);
+      return;
+    }
+
+    uiDryingItems = dryList;
+    if (uiDryingItems.empty()) {
+      lv_obj_t *box = createStyledCard(contMaterialsList, 744, 130);
+      lv_obj_t *l1 = lv_label_create(box);
+      lv_label_set_text(l1, dryUpdatedMs == 0
+        ? "Lade aktive Trocknungen..."
+        : "Aktuell trocknet keine Spule.\nTippe eine Spule an (oder halte sie an NFC) -> 'Trocknen starten'.");
+      lv_obj_set_style_text_align(l1, LV_TEXT_ALIGN_CENTER, 0);
+      lv_obj_set_style_text_color(l1, COL_MUTED, 0);
+      lv_obj_center(l1);
+      return;
+    }
+
+    for (size_t i = 0; i < uiDryingItems.size(); i++) {
+      const auto &it = uiDryingItems[i];
+      int remSec = calcLiveRemainingSec(it.dryingRemainingSec, it.fetchedAtMs);
+      int pct = calcLiveDryingPct(it.dryingDurationMin, it.dryingRemainingSec, it.fetchedAtMs);
+      bool done = (remSec <= 0);
+      lv_color_t accent = done ? COL_GREEN : COL_AMBER;
+
+      lv_obj_t *card = lv_btn_create(contMaterialsList);
+      lv_obj_set_size(card, 744, 106);
+      lv_obj_set_style_bg_color(card, COL_CARD, 0);
+      lv_obj_set_style_bg_color(card, COL_PRESSED, LV_STATE_PRESSED);
+      lv_obj_set_style_border_color(card, accent, 0);
+      lv_obj_set_style_border_width(card, 2, 0);
+      lv_obj_set_style_radius(card, 14, 0);
+      lv_obj_set_style_shadow_width(card, 0, 0);
+      lv_obj_set_style_pad_all(card, 12, 0);
+      lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+      lv_obj_t *sw = lv_obj_create(card);
+      lv_obj_set_size(sw, 48, 48);
+      lv_obj_set_pos(sw, 2, 4);
+      lv_obj_set_style_bg_color(sw, parseHexColor(it.colorHex, COL_PURPLE), 0);
+      lv_obj_set_style_border_color(sw, COL_BORDER, 0);
+      lv_obj_set_style_border_width(sw, 2, 0);
+      lv_obj_set_style_radius(sw, 12, 0);
+      lv_obj_clear_flag(sw, LV_OBJ_FLAG_CLICKABLE);
+      lv_obj_clear_flag(sw, LV_OBJ_FLAG_SCROLLABLE);
+      lv_obj_t *lNum = lv_label_create(sw);
+      lv_label_set_text(lNum, it.unitNumber.c_str());
+      lv_obj_set_style_text_font(lNum, &fb_font_de_12, 0);
+      lv_obj_set_style_text_color(lNum, COL_WHITE, 0);
+      lv_obj_center(lNum);
+
+      String title = it.materialName;
+      if (title.length() > 30) title = title.substring(0, 27) + "...";
+      title += " " + it.unitNumber;
+      lv_obj_t *lTitle = lv_label_create(card);
+      lv_label_set_text(lTitle, title.c_str());
+      lv_obj_set_style_text_font(lTitle, &fb_font_de_16, 0);
+      lv_obj_set_style_text_color(lTitle, COL_TEXT, 0);
+      lv_obj_set_pos(lTitle, 62, 2);
+      lv_obj_clear_flag(lTitle, LV_OBJ_FLAG_CLICKABLE);
+
+      String meta;
+      if (it.dryingTempC > 0) meta += String(it.dryingTempC) + " °C";
+      if (it.dryingDurationMin > 0) {
+        if (meta.length() > 0) meta += "  |  ";
+        meta += formatDurationMinLabel(it.dryingDurationMin);
+      }
+      if (it.dryingStartedLabel.length() > 0 && it.dryingEndsLabel.length() > 0) {
+        if (meta.length() > 0) meta += "  |  ";
+        meta += it.dryingStartedLabel + " -> " + it.dryingEndsLabel;
+      }
+      lv_obj_t *lMeta = lv_label_create(card);
+      lv_label_set_text(lMeta, meta.c_str());
+      lv_obj_set_style_text_font(lMeta, &fb_font_de_14, 0);
+      lv_obj_set_style_text_color(lMeta, COL_MUTED, 0);
+      lv_obj_set_pos(lMeta, 62, 26);
+      lv_obj_clear_flag(lMeta, LV_OBJ_FLAG_CLICKABLE);
+
+      // Fortschrittsbalken
+      lv_obj_t *pBar = lv_bar_create(card);
+      lv_obj_set_size(pBar, 460, 12);
+      lv_obj_set_pos(pBar, 62, 60);
+      lv_bar_set_range(pBar, 0, 100);
+      lv_bar_set_value(pBar, pct, LV_ANIM_OFF);
+      lv_obj_set_style_bg_color(pBar, COL_CARD_DARK, LV_PART_MAIN);
+      lv_obj_set_style_bg_color(pBar, accent, LV_PART_INDICATOR);
+      lv_obj_set_style_radius(pBar, 6, LV_PART_MAIN);
+      lv_obj_set_style_radius(pBar, 6, LV_PART_INDICATOR);
+      lv_obj_clear_flag(pBar, LV_OBJ_FLAG_CLICKABLE);
+      dryingCardBars.push_back(pBar);
+
+      // Live-Restzeit oben rechts
+      lv_obj_t *lRem = lv_label_create(card);
+      lv_label_set_text(lRem, formatDryingDuration(remSec).c_str());
+      lv_obj_set_style_text_font(lRem, &fb_font_de_20, 0);
+      lv_obj_set_style_text_color(lRem, accent, 0);
+      lv_obj_align(lRem, LV_ALIGN_TOP_RIGHT, -6, 2);
+      lv_obj_clear_flag(lRem, LV_OBJ_FLAG_CLICKABLE);
+      dryingCardRemainLbls.push_back(lRem);
+
+      // 1-Tap "Beenden"-Button unten rechts
+      lv_obj_t *btnStop = lv_btn_create(card);
+      lv_obj_set_size(btnStop, 126, 36);
+      lv_obj_align(btnStop, LV_ALIGN_BOTTOM_RIGHT, -2, -2);
+      lv_obj_set_style_bg_color(btnStop, done ? COL_GREEN : COL_BORDER, 0);
+      lv_obj_set_style_radius(btnStop, 9, 0);
+      lv_obj_t *lStop = lv_label_create(btnStop);
+      lv_label_set_text(lStop, LV_SYMBOL_OK "  Beenden");
+      lv_obj_set_style_text_font(lStop, &fb_font_de_14, 0);
+      lv_obj_set_style_text_color(lStop, done ? COL_WHITE : COL_TEXT, 0);
+      lv_obj_center(lStop);
+      lv_obj_add_event_cb(btnStop, [](lv_event_t *e) {
+        lv_event_stop_bubbling(e);
+        int uid = (int)(intptr_t)lv_event_get_user_data(e);
+        if (uid > 0) {
+          showNfcToast("Beende Trocknung...", COL_AMBER, 2500);
+          enqueueNetJob(NET_JOB_UNIT_ACTION, false, "{\"action\":\"stop_drying\"}", uid);
+        }
+      }, LV_EVENT_CLICKED, (void *)(intptr_t)it.unitId);
+
+      // Tippen auf Karte -> Spulen-Details oeffnen
+      lv_obj_add_event_cb(card, [](lv_event_t *e) {
+        size_t idx = (size_t)(uintptr_t)lv_event_get_user_data(e);
+        if (idx < uiDryingItems.size()) {
+          openUnitDetailScreen(uiDryingItems[idx].unitId, uiDryingItems[idx].materialName, SCR_MATERIALS);
+        }
+      }, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
+    }
+    return;
+  }
+
+  // --- STANDARD-ANSICHT: ALLE / KNAPP ---
+  if (lblMaterialsStatus) {
+    String s = err.length() > 0 ? "Fehler" : (String(list.size()) + " Art.");
+    lv_label_set_text(lblMaterialsStatus, s.c_str());
+    lv_obj_set_style_text_color(lblMaterialsStatus, err.length() > 0 ? COL_RED : COL_MUTED, 0);
+    lv_obj_align(lblMaterialsStatus, LV_ALIGN_RIGHT_MID, -142, 0);
   }
 
   if (err == "NOT_PAIRED") {
@@ -3781,7 +4214,7 @@ void renderMaterialsListUI() {
   if (list.empty()) {
     lv_obj_t *box = createStyledCard(contMaterialsList, 744, 100);
     lv_obj_t *l1 = lv_label_create(box);
-    lv_label_set_text(l1, updatedMs == 0 ? "Lade Materialien..." : (materialsLowOnly ? "Keine knappen Materialien." : "Noch keine Materialien im Bestand."));
+    lv_label_set_text(l1, updatedMs == 0 ? "Lade Materialien..." : (materialFilterMode == MAT_FILTER_LOW ? "Keine knappen Materialien." : "Noch keine Materialien im Bestand."));
     lv_obj_set_style_text_color(l1, COL_MUTED, 0);
     lv_obj_center(l1);
     return;
@@ -4020,6 +4453,9 @@ static void closeUnitModal() {
     unitModalOverlay = nullptr;
     unitWeightTa = nullptr;
     unitWeightKb = nullptr;
+    dryingModalDurLbl = nullptr;
+    dryingModalTempLbl = nullptr;
+    dryingModalStartBtnLbl = nullptr;
   }
 }
 
@@ -4305,6 +4741,316 @@ static void openLoadDeviceModal() {
   }
 }
 
+static void refreshDryingModalLabels() {
+  if (dryingModalDurLbl) {
+    lv_label_set_text(dryingModalDurLbl, formatDurationMinLabel(dryingModalDurMin).c_str());
+  }
+  if (dryingModalTempLbl) {
+    String t = dryingModalTempC > 0 ? (String(dryingModalTempC) + " °C") : "–";
+    lv_label_set_text(dryingModalTempLbl, t.c_str());
+  }
+  if (dryingModalStartBtnLbl) {
+    String btnTxt = LV_SYMBOL_CHARGE "  Starten (";
+    if (dryingModalTempC > 0) btnTxt += String(dryingModalTempC) + " °C, ";
+    btnTxt += formatDurationMinLabel(dryingModalDurMin) + ")";
+    lv_label_set_text(dryingModalStartBtnLbl, btnTxt.c_str());
+  }
+}
+
+static void openDryingActionModal() {
+  closeUnitModal();
+  unitModalOverlay = lv_obj_create(scrUnitDetail);
+  lv_obj_set_size(unitModalOverlay, SCREEN_W, SCREEN_H);
+  lv_obj_set_pos(unitModalOverlay, 0, 0);
+  lv_obj_set_style_bg_color(unitModalOverlay, lv_color_hex(0x020617), 0);
+  lv_obj_set_style_bg_opa(unitModalOverlay, LV_OPA_80, 0);
+  lv_obj_set_style_border_width(unitModalOverlay, 0, 0);
+  lv_obj_set_style_radius(unitModalOverlay, 0, 0);
+  lv_obj_clear_flag(unitModalOverlay, LV_OBJ_FLAG_SCROLLABLE);
+
+  // FALL A: Spule trocknet bereits -> Live-Status & Beenden-Dialog
+  if (uiUnitDetail.isDrying) {
+    int rem = calcLiveRemainingSec(uiUnitDetail.dryingRemainingSec, uiUnitDetail.dryingFetchedAtMs);
+    int pct = calcLiveDryingPct(uiUnitDetail.dryingDurationMin, uiUnitDetail.dryingRemainingSec, uiUnitDetail.dryingFetchedAtMs);
+    bool done = (rem <= 0);
+
+    lv_obj_t *box = createStyledCard(unitModalOverlay, 580, 290);
+    lv_obj_center(box);
+
+    lv_obj_t *lH = lv_label_create(box);
+    lv_label_set_text(lH, done ? (LV_SYMBOL_OK "  Trocknung abgeschlossen!") : (LV_SYMBOL_CHARGE "  Aktive Trocknung"));
+    lv_obj_set_style_text_font(lH, &fb_font_de_20, 0);
+    lv_obj_set_style_text_color(lH, done ? COL_GREEN : COL_AMBER, 0);
+    lv_obj_set_pos(lH, 4, 2);
+
+    String info = uiUnitDetail.materialName + " " + uiUnitDetail.unitNumber + "\n";
+    if (uiUnitDetail.dryingTempC > 0) info += "Temperatur: " + String(uiUnitDetail.dryingTempC) + " °C   |   ";
+    info += "Dauer: " + formatDurationMinLabel(uiUnitDetail.dryingDurationMin > 0 ? uiUnitDetail.dryingDurationMin : 240);
+    if (uiUnitDetail.dryingStartedLabel.length() > 0 && uiUnitDetail.dryingEndsLabel.length() > 0) {
+      info += "\nZeitraum: " + uiUnitDetail.dryingStartedLabel + " -> " + uiUnitDetail.dryingEndsLabel;
+    }
+    lv_obj_t *lInfo = lv_label_create(box);
+    lv_label_set_text(lInfo, info.c_str());
+    lv_obj_set_style_text_font(lInfo, &fb_font_de_14, 0);
+    lv_obj_set_style_text_color(lInfo, COL_MUTED, 0);
+    lv_obj_set_style_text_line_space(lInfo, 4, 0);
+    lv_obj_set_pos(lInfo, 4, 40);
+
+    lv_obj_t *lRem = lv_label_create(box);
+    String rTxt = done ? "FERTIG!" : ("Verbleibend:  " + formatDryingDuration(rem));
+    lv_label_set_text(lRem, rTxt.c_str());
+    lv_obj_set_style_text_font(lRem, &fb_font_de_20, 0);
+    lv_obj_set_style_text_color(lRem, done ? COL_GREEN : COL_AMBER, 0);
+    lv_obj_set_pos(lRem, 4, 118);
+
+    lv_obj_t *bar = lv_bar_create(box);
+    lv_obj_set_size(bar, 536, 16);
+    lv_obj_set_pos(bar, 4, 152);
+    lv_bar_set_range(bar, 0, 100);
+    lv_bar_set_value(bar, pct, LV_ANIM_OFF);
+    lv_obj_set_style_bg_color(bar, COL_CARD_DARK, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(bar, done ? COL_GREEN : COL_AMBER, LV_PART_INDICATOR);
+    lv_obj_set_style_radius(bar, 8, LV_PART_MAIN);
+    lv_obj_set_style_radius(bar, 8, LV_PART_INDICATOR);
+
+    lv_obj_t *bCan = lv_btn_create(box);
+    lv_obj_set_size(bCan, 170, 48);
+    lv_obj_align(bCan, LV_ALIGN_BOTTOM_LEFT, 4, 0);
+    lv_obj_set_style_bg_color(bCan, COL_BORDER, 0);
+    lv_obj_set_style_radius(bCan, 10, 0);
+    lv_obj_t *lC = lv_label_create(bCan);
+    lv_label_set_text(lC, "Schließen");
+    lv_obj_set_style_text_color(lC, COL_TEXT, 0);
+    lv_obj_center(lC);
+    lv_obj_add_event_cb(bCan, [](lv_event_t *) { closeUnitModal(); }, LV_EVENT_CLICKED, nullptr);
+
+    lv_obj_t *bStop = lv_btn_create(box);
+    lv_obj_set_size(bStop, 340, 48);
+    lv_obj_align(bStop, LV_ALIGN_BOTTOM_RIGHT, -4, 0);
+    lv_obj_set_style_bg_color(bStop, COL_GREEN, 0);
+    lv_obj_set_style_radius(bStop, 10, 0);
+    lv_obj_t *lS = lv_label_create(bStop);
+    lv_label_set_text(lS, LV_SYMBOL_OK "  Trocknung beenden & speichern");
+    lv_obj_set_style_text_font(lS, &fb_font_de_16, 0);
+    lv_obj_set_style_text_color(lS, COL_WHITE, 0);
+    lv_obj_center(lS);
+    lv_obj_add_event_cb(bStop, [](lv_event_t *) {
+      sendUnitActionJson(uiUnitDetail.unitId, "{\"action\":\"stop_drying\"}", "Beende Trocknung...");
+    }, LV_EVENT_CLICKED, nullptr);
+    return;
+  }
+
+  // FALL B: Trocknung starten -> Empfehlungen anzeigen & Dauer/Temp waehlbar
+  dryingModalDurMin = (uiUnitDetail.dryTimeHours > 0.0f) ? (int)roundf(uiUnitDetail.dryTimeHours * 60.0f) : 240;
+  if (dryingModalDurMin < 30) dryingModalDurMin = 30;
+  dryingModalTempC = uiUnitDetail.dryTemp > 0 ? uiUnitDetail.dryTemp : 55;
+
+  lv_obj_t *box = createStyledCard(unitModalOverlay, 660, 404);
+  lv_obj_center(box);
+
+  lv_obj_t *lH = lv_label_create(box);
+  lv_label_set_text(lH, LV_SYMBOL_CHARGE "  Filament-Trocknung starten");
+  lv_obj_set_style_text_font(lH, &fb_font_de_20, 0);
+  lv_obj_set_style_text_color(lH, COL_TEXT, 0);
+  lv_obj_set_pos(lH, 4, 2);
+
+  // Empfehlungs-Banner (aus Material / Kategorie / Standard)
+  lv_obj_t *recBox = lv_obj_create(box);
+  lv_obj_set_size(recBox, 616, 66);
+  lv_obj_set_pos(recBox, 4, 38);
+  lv_obj_set_style_bg_color(recBox, colPillBlueBg(), 0);
+  lv_obj_set_style_border_color(recBox, COL_BLUE, 0);
+  lv_obj_set_style_border_width(recBox, 1, 0);
+  lv_obj_set_style_radius(recBox, 12, 0);
+  lv_obj_set_style_pad_all(recBox, 10, 0);
+  lv_obj_clear_flag(recBox, LV_OBJ_FLAG_SCROLLABLE);
+
+  String recHead = "Trocknungsempfehlung";
+  if (uiUnitDetail.dryRecSource == "material") recHead += " (Material-Daten):";
+  else if (uiUnitDetail.dryRecSource == "category") recHead += " (Kategorie):";
+  else if (uiUnitDetail.dryRecSource == "preset") recHead += " (Richtwert " + uiUnitDetail.categoryName + "):";
+  else recHead += " (Standard-Richtwert):";
+
+  lv_obj_t *lRec1 = lv_label_create(recBox);
+  lv_label_set_text(lRec1, recHead.c_str());
+  lv_obj_set_style_text_font(lRec1, &fb_font_de_12, 0);
+  lv_obj_set_style_text_color(lRec1, COL_MUTED, 0);
+  lv_obj_set_pos(lRec1, 2, 0);
+
+  String recVal;
+  if (uiUnitDetail.dryTemp > 0 || uiUnitDetail.dryTimeHours > 0.0f) {
+    if (uiUnitDetail.dryTemp > 0) recVal += String(uiUnitDetail.dryTemp) + " °C";
+    if (uiUnitDetail.dryTimeHours > 0.0f) {
+      if (recVal.length() > 0) recVal += "   für   ";
+      recVal += formatDurationMinLabel((int)roundf(uiUnitDetail.dryTimeHours * 60.0f));
+    }
+  } else {
+    recVal = "Keine feste Empfehlung hinterlegt (Vorschlag: 55 °C für 4,0 Std.)";
+  }
+  if (uiUnitDetail.lastDriedLabel.length() > 0) {
+    recVal += "   |   Zuletzt: " + uiUnitDetail.lastDriedLabel;
+  }
+  lv_obj_t *lRec2 = lv_label_create(recBox);
+  lv_label_set_text(lRec2, recVal.c_str());
+  lv_obj_set_style_text_font(lRec2, &fb_font_de_16, 0);
+  lv_obj_set_style_text_color(lRec2, COL_TEXT, 0);
+  lv_obj_set_pos(lRec2, 2, 20);
+
+  // Dauer-Auswahl: Schnell-Presets (2h, 4h, 6h, 8h, 12h) + -30m / +30m
+  lv_obj_t *lDurT = lv_label_create(box);
+  lv_label_set_text(lDurT, "Trocknungsdauer:");
+  lv_obj_set_style_text_font(lDurT, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lDurT, COL_MUTED, 0);
+  lv_obj_set_pos(lDurT, 4, 118);
+
+  lv_obj_t *bDurM = lv_btn_create(box);
+  lv_obj_set_size(bDurM, 74, 42);
+  lv_obj_set_pos(bDurM, 4, 142);
+  lv_obj_set_style_bg_color(bDurM, COL_BORDER, 0);
+  lv_obj_set_style_radius(bDurM, 10, 0);
+  lv_obj_t *lDM = lv_label_create(bDurM);
+  lv_label_set_text(lDM, "-30m");
+  lv_obj_set_style_text_color(lDM, COL_TEXT, 0);
+  lv_obj_center(lDM);
+  lv_obj_add_event_cb(bDurM, [](lv_event_t *) {
+    if (dryingModalDurMin > 30) dryingModalDurMin -= 30;
+    refreshDryingModalLabels();
+  }, LV_EVENT_CLICKED, nullptr);
+
+  dryingModalDurLbl = lv_label_create(box);
+  lv_obj_set_width(dryingModalDurLbl, 114);
+  lv_obj_set_style_text_align(dryingModalDurLbl, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_set_style_text_font(dryingModalDurLbl, &fb_font_de_20, 0);
+  lv_obj_set_style_text_color(dryingModalDurLbl, COL_AMBER, 0);
+  lv_obj_set_pos(dryingModalDurLbl, 84, 150);
+
+  lv_obj_t *bDurP = lv_btn_create(box);
+  lv_obj_set_size(bDurP, 74, 42);
+  lv_obj_set_pos(bDurP, 204, 142);
+  lv_obj_set_style_bg_color(bDurP, COL_BORDER, 0);
+  lv_obj_set_style_radius(bDurP, 10, 0);
+  lv_obj_t *lDP = lv_label_create(bDurP);
+  lv_label_set_text(lDP, "+30m");
+  lv_obj_set_style_text_color(lDP, COL_TEXT, 0);
+  lv_obj_center(lDP);
+  lv_obj_add_event_cb(bDurP, [](lv_event_t *) {
+    if (dryingModalDurMin < 48 * 60) dryingModalDurMin += 30;
+    refreshDryingModalLabels();
+  }, LV_EVENT_CLICKED, nullptr);
+
+  static const int presetHours[] = {2, 4, 6, 8, 12};
+  for (int i = 0; i < 5; i++) {
+    lv_obj_t *bp = lv_btn_create(box);
+    lv_obj_set_size(bp, 60, 42);
+    lv_obj_set_pos(bp, 294 + i * 66, 142);
+    lv_obj_set_style_bg_color(bp, COL_CARD_DARK, 0);
+    lv_obj_set_style_border_color(bp, COL_BORDER, 0);
+    lv_obj_set_style_border_width(bp, 1, 0);
+    lv_obj_set_style_radius(bp, 10, 0);
+    lv_obj_t *lp = lv_label_create(bp);
+    lv_label_set_text(lp, (String(presetHours[i]) + "h").c_str());
+    lv_obj_set_style_text_font(lp, &fb_font_de_14, 0);
+    lv_obj_set_style_text_color(lp, COL_TEXT, 0);
+    lv_obj_center(lp);
+    lv_obj_add_event_cb(bp, [](lv_event_t *e) {
+      int hrs = (int)(intptr_t)lv_event_get_user_data(e);
+      dryingModalDurMin = hrs * 60;
+      refreshDryingModalLabels();
+    }, LV_EVENT_CLICKED, (void *)(intptr_t)presetHours[i]);
+  }
+
+  // Temperatur-Auswahl: -5 C / Wert / +5 C + Schnell-Presets (45, 55, 65, 70, 80)
+  lv_obj_t *lTmpT = lv_label_create(box);
+  lv_label_set_text(lTmpT, "Trocknungstemperatur:");
+  lv_obj_set_style_text_font(lTmpT, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lTmpT, COL_MUTED, 0);
+  lv_obj_set_pos(lTmpT, 4, 202);
+
+  lv_obj_t *bTmpM = lv_btn_create(box);
+  lv_obj_set_size(bTmpM, 74, 42);
+  lv_obj_set_pos(bTmpM, 4, 226);
+  lv_obj_set_style_bg_color(bTmpM, COL_BORDER, 0);
+  lv_obj_set_style_radius(bTmpM, 10, 0);
+  lv_obj_t *lTM = lv_label_create(bTmpM);
+  lv_label_set_text(lTM, "-5 °C");
+  lv_obj_set_style_text_color(lTM, COL_TEXT, 0);
+  lv_obj_center(lTM);
+  lv_obj_add_event_cb(bTmpM, [](lv_event_t *) {
+    if (dryingModalTempC > 30) dryingModalTempC -= 5;
+    refreshDryingModalLabels();
+  }, LV_EVENT_CLICKED, nullptr);
+
+  dryingModalTempLbl = lv_label_create(box);
+  lv_obj_set_width(dryingModalTempLbl, 114);
+  lv_obj_set_style_text_align(dryingModalTempLbl, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_set_style_text_font(dryingModalTempLbl, &fb_font_de_20, 0);
+  lv_obj_set_style_text_color(dryingModalTempLbl, COL_BLUE, 0);
+  lv_obj_set_pos(dryingModalTempLbl, 84, 234);
+
+  lv_obj_t *bTmpP = lv_btn_create(box);
+  lv_obj_set_size(bTmpP, 74, 42);
+  lv_obj_set_pos(bTmpP, 204, 226);
+  lv_obj_set_style_bg_color(bTmpP, COL_BORDER, 0);
+  lv_obj_set_style_radius(bTmpP, 10, 0);
+  lv_obj_t *lTP = lv_label_create(bTmpP);
+  lv_label_set_text(lTP, "+5 °C");
+  lv_obj_set_style_text_color(lTP, COL_TEXT, 0);
+  lv_obj_center(lTP);
+  lv_obj_add_event_cb(bTmpP, [](lv_event_t *) {
+    if (dryingModalTempC < 120) dryingModalTempC += 5;
+    refreshDryingModalLabels();
+  }, LV_EVENT_CLICKED, nullptr);
+
+  static const int presetTemps[] = {45, 55, 65, 70, 80};
+  for (int i = 0; i < 5; i++) {
+    lv_obj_t *bt = lv_btn_create(box);
+    lv_obj_set_size(bt, 60, 42);
+    lv_obj_set_pos(bt, 294 + i * 66, 226);
+    lv_obj_set_style_bg_color(bt, COL_CARD_DARK, 0);
+    lv_obj_set_style_border_color(bt, COL_BORDER, 0);
+    lv_obj_set_style_border_width(bt, 1, 0);
+    lv_obj_set_style_radius(bt, 10, 0);
+    lv_obj_t *lt = lv_label_create(bt);
+    lv_label_set_text(lt, (String(presetTemps[i]) + "°").c_str());
+    lv_obj_set_style_text_font(lt, &fb_font_de_14, 0);
+    lv_obj_set_style_text_color(lt, COL_TEXT, 0);
+    lv_obj_center(lt);
+    lv_obj_add_event_cb(bt, [](lv_event_t *e) {
+      dryingModalTempC = (int)(intptr_t)lv_event_get_user_data(e);
+      refreshDryingModalLabels();
+    }, LV_EVENT_CLICKED, (void *)(intptr_t)presetTemps[i]);
+  }
+
+  // Untere Aktionsleiste
+  lv_obj_t *bNo = lv_btn_create(box);
+  lv_obj_set_size(bNo, 170, 50);
+  lv_obj_align(bNo, LV_ALIGN_BOTTOM_LEFT, 4, 0);
+  lv_obj_set_style_bg_color(bNo, COL_BORDER, 0);
+  lv_obj_set_style_radius(bNo, 12, 0);
+  lv_obj_t *lN = lv_label_create(bNo);
+  lv_label_set_text(lN, "Abbrechen");
+  lv_obj_set_style_text_color(lN, COL_TEXT, 0);
+  lv_obj_center(lN);
+  lv_obj_add_event_cb(bNo, [](lv_event_t *) { closeUnitModal(); }, LV_EVENT_CLICKED, nullptr);
+
+  lv_obj_t *bGo = lv_btn_create(box);
+  lv_obj_set_size(bGo, 420, 50);
+  lv_obj_align(bGo, LV_ALIGN_BOTTOM_RIGHT, -4, 0);
+  lv_obj_set_style_bg_color(bGo, COL_AMBER, 0);
+  lv_obj_set_style_radius(bGo, 12, 0);
+  dryingModalStartBtnLbl = lv_label_create(bGo);
+  lv_obj_set_style_text_font(dryingModalStartBtnLbl, &fb_font_de_16, 0);
+  lv_obj_set_style_text_color(dryingModalStartBtnLbl, COL_WHITE, 0);
+  lv_obj_center(dryingModalStartBtnLbl);
+  lv_obj_add_event_cb(bGo, [](lv_event_t *) {
+    String body = "{\"action\":\"start_drying\",\"duration_minutes\":" + String(dryingModalDurMin) +
+                  ",\"temp_c\":" + String(dryingModalTempC) + "}";
+    sendUnitActionJson(uiUnitDetail.unitId, body, "Starte Trocknung...");
+  }, LV_EVENT_CLICKED, nullptr);
+
+  refreshDryingModalLabels();
+}
+
 static void openMarkEmptyModal() {
   closeUnitModal();
   unitModalOverlay = lv_obj_create(scrUnitDetail);
@@ -4412,6 +5158,8 @@ void buildUnitDetailScreen() {
 void renderUnitDetailUI() {
   if (!contUnitDetailBody) return;
   lv_obj_clean(contUnitDetailBody);
+  unitDryingCountdownLbl = nullptr;
+  unitDryingBar = nullptr;
 
   String err;
   TerminalUnitDetail u;
@@ -4531,7 +5279,7 @@ void renderUnitDetailUI() {
   lv_obj_set_style_text_color(lD1, COL_TEXT, 0);
   lv_obj_set_pos(lD1, 2, 122);
 
-  // Detail-Zeile 2: Drucktemperaturen (falls vorhanden)
+  // Detail-Zeile 2: Drucktemperaturen & Trocknungsempfehlung
   String d2;
   if (u.nozzleMin > 0 || u.nozzleMax > 0) {
     d2 += "Düse: ";
@@ -4542,17 +5290,83 @@ void renderUnitDetailUI() {
     }
   }
   if (u.bedTemp > 0) {
-    if (d2.length() > 0) d2 += "   |   ";
+    if (d2.length() > 0) d2 += "  |  ";
     d2 += "Bett: " + String(u.bedTemp) + " °C";
+  }
+  if (u.dryTemp > 0 || u.dryTimeHours > 0.0f) {
+    if (d2.length() > 0) d2 += "  |  ";
+    d2 += "Trocknen: ";
+    if (u.dryTemp > 0) d2 += String(u.dryTemp) + " °C";
+    if (u.dryTimeHours > 0.0f) {
+      if (u.dryTemp > 0) d2 += " / ";
+      d2 += formatDurationMinLabel((int)roundf(u.dryTimeHours * 60.0f));
+    }
+  }
+  if (u.lastDriedLabel.length() > 0 && !u.isDrying) {
+    if (d2.length() > 0) d2 += "  |  ";
+    d2 += "Getrocknet: " + u.lastDriedLabel;
   }
   if (d2.length() == 0) d2 = "Tipp: Halte jederzeit eine andere NFC-Spule an den Leser, um direkt zu wechseln.";
   lv_obj_t *lD2 = lv_label_create(card);
   lv_label_set_text(lD2, d2.c_str());
+  lv_label_set_long_mode(lD2, LV_LABEL_LONG_DOT);
+  lv_obj_set_width(lD2, 708);
   lv_obj_set_style_text_font(lD2, &fb_font_de_14, 0);
   lv_obj_set_style_text_color(lD2, COL_MUTED, 0);
   lv_obj_set_pos(lD2, 2, 152);
 
-  // 4 grosse Aktions-Buttons (wenn Freigabe materials_write aktiv!)
+  // Live-Trocknungs-Karte, wenn diese Spule gerade trocknet!
+  if (u.isDrying) {
+    int remSec = calcLiveRemainingSec(u.dryingRemainingSec, u.dryingFetchedAtMs);
+    int pct = calcLiveDryingPct(u.dryingDurationMin, u.dryingRemainingSec, u.dryingFetchedAtMs);
+    bool done = (remSec <= 0);
+    lv_color_t dryCol = done ? COL_GREEN : COL_AMBER;
+
+    lv_obj_t *dryCard = createStyledCard(contUnitDetailBody, 744, 88, 14);
+    lv_obj_set_style_border_color(dryCard, dryCol, 0);
+    lv_obj_set_style_border_width(dryCard, 2, 0);
+
+    String dryHead = done ? (LV_SYMBOL_OK "  Trocknung abgeschlossen") : (LV_SYMBOL_CHARGE "  Trocknung läuft");
+    if (u.dryingTempC > 0) dryHead += "  (" + String(u.dryingTempC) + " °C)";
+    lv_obj_t *lDH = lv_label_create(dryCard);
+    lv_label_set_text(lDH, dryHead.c_str());
+    lv_obj_set_style_text_font(lDH, &fb_font_de_16, 0);
+    lv_obj_set_style_text_color(lDH, dryCol, 0);
+    lv_obj_set_pos(lDH, 2, 0);
+
+    unitDryingCountdownLbl = lv_label_create(dryCard);
+    String cdTxt = done ? "Trocknung FERTIG!" : ("Noch " + formatDryingDuration(remSec));
+    lv_label_set_text(unitDryingCountdownLbl, cdTxt.c_str());
+    lv_obj_set_style_text_font(unitDryingCountdownLbl, &fb_font_de_20, 0);
+    lv_obj_set_style_text_color(unitDryingCountdownLbl, dryCol, 0);
+    lv_obj_align(unitDryingCountdownLbl, LV_ALIGN_TOP_RIGHT, -2, -2);
+
+    unitDryingBar = lv_bar_create(dryCard);
+    lv_obj_set_size(unitDryingBar, 450, 14);
+    lv_obj_set_pos(unitDryingBar, 2, 38);
+    lv_bar_set_range(unitDryingBar, 0, 100);
+    lv_bar_set_value(unitDryingBar, pct, LV_ANIM_OFF);
+    lv_obj_set_style_bg_color(unitDryingBar, COL_CARD_DARK, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(unitDryingBar, dryCol, LV_PART_INDICATOR);
+    lv_obj_set_style_radius(unitDryingBar, 7, LV_PART_MAIN);
+    lv_obj_set_style_radius(unitDryingBar, 7, LV_PART_INDICATOR);
+
+    String dryTimes;
+    if (u.dryingStartedLabel.length() > 0 && u.dryingEndsLabel.length() > 0) {
+      dryTimes = u.dryingStartedLabel + " -> " + u.dryingEndsLabel;
+    }
+    if (u.dryingDurationMin > 0) {
+      if (dryTimes.length() > 0) dryTimes += "  |  ";
+      dryTimes += formatDurationMinLabel(u.dryingDurationMin);
+    }
+    lv_obj_t *lDT = lv_label_create(dryCard);
+    lv_label_set_text(lDT, dryTimes.c_str());
+    lv_obj_set_style_text_font(lDT, &fb_font_de_14, 0);
+    lv_obj_set_style_text_color(lDT, COL_MUTED, 0);
+    lv_obj_align(lDT, LV_ALIGN_BOTTOM_RIGHT, -2, -2);
+  }
+
+  // Aktions-Buttons (wenn Freigabe materials_write aktiv!)
   if (!u.canWrite) {
     lv_obj_t *roBox = createStyledCard(contUnitDetailBody, 744, 68);
     lv_obj_t *lRo = lv_label_create(roBox);
@@ -4564,7 +5378,7 @@ void renderUnitDetailUI() {
   }
 
   lv_obj_t *actRow = lv_obj_create(contUnitDetailBody);
-  lv_obj_set_size(actRow, 744, 154);
+  lv_obj_set_size(actRow, 744, 150);
   lv_obj_set_style_bg_opa(actRow, LV_OPA_TRANSP, 0);
   lv_obj_set_style_border_width(actRow, 0, 0);
   lv_obj_set_style_pad_all(actRow, 0, 0);
@@ -4586,10 +5400,15 @@ void renderUnitDetailUI() {
     lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, nullptr);
   };
 
-  addActionBtn(0,   0,  364, 68, LV_SYMBOL_EDIT "  Gewicht / Verbrauch", COL_BLUE, [](lv_event_t *) { openWeightActionModal(); });
-  addActionBtn(380, 0,  364, 68, LV_SYMBOL_UPLOAD "  In Drucker laden",  COL_GREEN, [](lv_event_t *) { openLoadDeviceModal(); });
-  addActionBtn(0,   80, 364, 68, LV_SYMBOL_REFRESH "  Status ändern",    COL_AMBER, [](lv_event_t *) { openStatusActionModal(); });
-  addActionBtn(380, 80, 364, 68, LV_SYMBOL_TRASH "  Als leer markieren", COL_RED,   [](lv_event_t *) { openMarkEmptyModal(); });
+  addActionBtn(0,   0,  364, 66, LV_SYMBOL_EDIT "  Gewicht / Verbrauch", COL_BLUE, [](lv_event_t *) { openWeightActionModal(); });
+  addActionBtn(380, 0,  364, 66, LV_SYMBOL_UPLOAD "  In Drucker laden",  COL_GREEN, [](lv_event_t *) { openLoadDeviceModal(); });
+  if (u.isDrying) {
+    addActionBtn(0,   78, 286, 66, LV_SYMBOL_OK "  Trocknen beenden", COL_GREEN, [](lv_event_t *) { openDryingActionModal(); });
+  } else {
+    addActionBtn(0,   78, 286, 66, LV_SYMBOL_CHARGE "  Trocknen starten", COL_AMBER, [](lv_event_t *) { openDryingActionModal(); });
+  }
+  addActionBtn(298, 78, 218, 66, LV_SYMBOL_REFRESH "  Status", COL_SLATE, [](lv_event_t *) { openStatusActionModal(); });
+  addActionBtn(528, 78, 216, 66, LV_SYMBOL_TRASH "  Als leer", COL_RED,   [](lv_event_t *) { openMarkEmptyModal(); });
 }
 
 // ============================================================
@@ -6123,7 +6942,11 @@ void openMaterialsScreen() {
   lv_scr_load(scrMaterials);
   renderMaterialsListUI();
   if (cfg.fbToken.length() > 0) {
-    enqueueNetJob(NET_JOB_FETCH_MATERIALS, false, "", materialsLowOnly ? 1 : 0);
+    if (materialFilterMode == MAT_FILTER_DRYING) {
+      enqueueNetJob(NET_JOB_FETCH_DRYING, false);
+    } else {
+      enqueueNetJob(NET_JOB_FETCH_MATERIALS, false, "", materialFilterMode == MAT_FILTER_LOW ? 1 : 0);
+    }
   }
 }
 
@@ -6287,6 +7110,7 @@ void updateHomeStatusUI() {
   uint32_t devUpdatedMs = 0;
   int matTotal = 0;
   int matLow = 0;
+  int matDrying = 0;
   uint32_t matUpdatedMs = 0;
 
   if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
@@ -6295,6 +7119,7 @@ void updateHomeStatusUI() {
     devUpdatedMs = netState.devicesUpdatedMs;
     matTotal = netState.materialsTotalCount;
     matLow = netState.materialsLowCount;
+    matDrying = netState.materialsDryingCount;
     matUpdatedMs = netState.materialsUpdatedMs;
     for (const auto &d : netState.devices) {
       if (d.isOnline) onlineCount++;
@@ -6352,12 +7177,20 @@ void updateHomeStatusUI() {
   if (lblTileMaterialSub) {
     if (cfg.fbToken.length() == 0) {
       lv_label_set_text(lblTileMaterialSub, "Zuerst in Einstellungen koppeln");
+      lv_obj_set_style_text_color(lblTileMaterialSub, COL_MUTED, 0);
+    } else if (matDrying > 0) {
+      String s = String(matDrying) + (matDrying == 1 ? " Spule trocknet!" : " Spulen trocknen!");
+      if (matTotal > 0) s += "  (" + String(matTotal) + " Art.)";
+      lv_label_set_text(lblTileMaterialSub, s.c_str());
+      lv_obj_set_style_text_color(lblTileMaterialSub, COL_AMBER, 0);
     } else if (matUpdatedMs > 0) {
       String s = String(matTotal) + " Artikel";
       if (matLow > 0) s += "  |  " + String(matLow) + " knapp";
       lv_label_set_text(lblTileMaterialSub, s.c_str());
+      lv_obj_set_style_text_color(lblTileMaterialSub, COL_MUTED, 0);
     } else {
       lv_label_set_text(lblTileMaterialSub, "Bestand, Spulen & NFC");
+      lv_obj_set_style_text_color(lblTileMaterialSub, COL_MUTED, 0);
     }
   }
 
@@ -6577,6 +7410,10 @@ static void rebuildAllScreensForTheme() {
     editorOverlay = nullptr;
   }
   unitModalOverlay = nullptr;
+  unitDryingCountdownLbl = nullptr;
+  unitDryingBar = nullptr;
+  dryingCardRemainLbls.clear();
+  dryingCardBars.clear();
 
   applyLvglTheme();
 
@@ -6733,6 +7570,7 @@ void loop() {
   bool needDevicesRender = false;
   bool needDetailRender = false;
   bool needMaterialsRender = false;
+  bool needDryingRender = false;
   bool needMatUnitsRender = false;
   bool needUnitDetailRender = false;
   bool didNfcLookup = false;
@@ -6780,6 +7618,10 @@ void loop() {
       if (netState.materialsReady) {
         netState.materialsReady = false;
         needMaterialsRender = true;
+      }
+      if (netState.dryingReady) {
+        netState.dryingReady = false;
+        needDryingRender = true;
       }
       if (netState.materialUnitsReady) {
         netState.materialUnitsReady = false;
@@ -6852,6 +7694,9 @@ void loop() {
   if (needMaterialsRender && activeScreen == SCR_MATERIALS) {
     renderMaterialsListUI();
   }
+  if (needDryingRender && activeScreen == SCR_MATERIALS && materialFilterMode == MAT_FILTER_DRYING) {
+    renderMaterialsListUI();
+  }
   if (needMatUnitsRender && activeScreen == SCR_MATERIAL_UNITS) {
     renderMaterialUnitsUI();
   }
@@ -6890,6 +7735,8 @@ void loop() {
           lv_label_set_text(lblUnitActionFeedback, unitActionMsg.c_str());
           lv_obj_set_style_text_color(lblUnitActionFeedback, COL_GREEN, 0);
         }
+      } else if (activeScreen == SCR_MATERIALS && materialFilterMode == MAT_FILTER_DRYING) {
+        enqueueNetJob(NET_JOB_FETCH_DRYING, false);
       }
       showNfcToast(LV_SYMBOL_OK "  " + unitActionMsg, COL_GREEN, 2400);
     } else {
@@ -6975,6 +7822,13 @@ void loop() {
       lastWifiWatchdogMs = millis();
       enqueueNetJob(NET_JOB_SILENT_RECONNECT, false);
     }
+  }
+
+  // Jede Sekunde Live-Trocknungs-Countdowns lokal weiterticken (0 Netzwerklast!)
+  static uint32_t lastDryingTickMs = 0;
+  if (!screenIsSleeping && !otaOverlayActive && (millis() - lastDryingTickMs) >= 1000) {
+    lastDryingTickMs = millis();
+    tickLiveDryingCountdowns();
   }
 
   // Alle 2 Sekunden Status-Pills aktualisieren
