@@ -29,7 +29,7 @@
 #include "fb_fonts_de.h"
 #include "pn532_uart.h"
 
-#define TERMINAL_FW_VERSION "0.6.3"
+#define TERMINAL_FW_VERSION "0.6.4"
 
 // ============================================================
 // PERSISTENTE EINSTELLUNGEN (NVS / Preferences)
@@ -275,6 +275,60 @@ struct TerminalFreeUnitRow {
   String unitLabel;
 };
 
+struct TerminalOrderSummary {
+  int id = 0;
+  String orderNumber;
+  String title;
+  String customerName;
+  String priority;
+  String priorityLabel;
+  String dueDate;
+  bool isOverdue = false;
+  int positionsCount = 0;
+  int donePositionsCount = 0;
+  int printingPositionsCount = 0;
+  String printHoursText;
+  String weightText;
+  String deviceName;
+  String materialName;
+};
+
+struct TerminalOrderPosition {
+  int positionNumber = 1;
+  String title;
+  String categoryLabel;
+  String status;
+  String statusLabel;
+  int quantity = 1;
+  String deviceName;
+  String materialSummary;
+  String colorHex;
+  String printHoursText;
+  String notes;
+  String filesSummary;
+};
+
+struct TerminalOrderDetail {
+  bool valid = false;
+  int id = 0;
+  String orderNumber;
+  String title;
+  String customerName;
+  String customerContact;
+  String sourceLabel;
+  String status;
+  String priority;
+  String priorityLabel;
+  String dueDate;
+  bool isOverdue = false;
+  String printHoursText;
+  String weightText;
+  String notes;
+  int positionsCount = 0;
+  int donePositionsCount = 0;
+  std::vector<TerminalOrderPosition> positions;
+};
+
 // ============================================================
 // HARDWARE & DISPLAY-ZUSTAND
 // ============================================================
@@ -296,6 +350,8 @@ enum ActiveScreenId : uint8_t {
   SCR_MATERIALS,
   SCR_MATERIAL_UNITS,
   SCR_UNIT_DETAIL,
+  SCR_ORDERS,
+  SCR_ORDER_DETAIL,
   SCR_NFC_ASSIGN,
   SCR_NFC,
   SCR_SETTINGS
@@ -319,6 +375,8 @@ enum NetJobType : uint8_t {
   NET_JOB_FETCH_DRYING,
   NET_JOB_FETCH_MATERIAL_UNITS,
   NET_JOB_FETCH_UNIT_DETAIL,
+  NET_JOB_FETCH_ORDERS,
+  NET_JOB_FETCH_ORDER_DETAIL,
   NET_JOB_NFC_LOOKUP,
   NET_JOB_UNIT_ACTION,
   NET_JOB_OTA_CHECK,
@@ -344,6 +402,8 @@ struct NetSharedState {
   bool dryingReady = false;
   bool materialUnitsReady = false;
   bool unitDetailReady = false;
+  bool ordersReady = false;
+  bool orderDetailReady = false;
   bool nfcLookupReady = false;
   bool unitActionReady = false;
 
@@ -395,6 +455,14 @@ struct NetSharedState {
 
   String unitDetailError = "";
   TerminalUnitDetail unitDetail;
+
+  // Aktive Aufträge & Detail-Ergebnisse
+  String ordersError = "";
+  std::vector<TerminalOrderSummary> orders;
+  uint32_t ordersUpdatedMs = 0;
+
+  String orderDetailError = "";
+  TerminalOrderDetail orderDetail;
 
   bool nfcLookupFound = false;
   String nfcLookupUid = "";
@@ -466,6 +534,8 @@ static lv_obj_t *scrDeviceDetail = nullptr;
 static lv_obj_t *scrMaterials = nullptr;
 static lv_obj_t *scrMaterialUnits = nullptr;
 static lv_obj_t *scrUnitDetail = nullptr;
+static lv_obj_t *scrOrders = nullptr;
+static lv_obj_t *scrOrderDetail = nullptr;
 static lv_obj_t *scrNfcAssign = nullptr;
 static lv_obj_t *scrNfc = nullptr;
 static lv_obj_t *scrSettings = nullptr;
@@ -482,6 +552,7 @@ static lv_obj_t *pillBackend = nullptr;
 static lv_obj_t *lblBackendBadge = nullptr;
 static lv_obj_t *lblTileDevicesSub = nullptr;
 static lv_obj_t *lblTileMaterialSub = nullptr;
+static lv_obj_t *lblTileOrdersSub = nullptr;
 static lv_obj_t *lblTileNfcSub = nullptr;
 static lv_obj_t *lblHomeFooter = nullptr;
 
@@ -580,6 +651,18 @@ static lv_obj_t *wizLblSummary = nullptr;
 static lv_obj_t *lblDetailTitle = nullptr;
 static lv_obj_t *lblDetailStatus = nullptr;
 static lv_obj_t *contDetailBody = nullptr;
+
+// Aufträge UI
+static lv_obj_t *lblOrdersStatus = nullptr;
+static lv_obj_t *contOrdersList = nullptr;
+static uint32_t lastOrdersAutoRefreshMs = 0;
+static int selectedOrderId = 0;
+static std::vector<TerminalOrderSummary> uiOrders;
+
+// Auftragsdetail UI
+static lv_obj_t *lblOrderDetailTitle = nullptr;
+static lv_obj_t *lblOrderDetailStatus = nullptr;
+static lv_obj_t *contOrderDetailBody = nullptr;
 
 // NFC-Screen UI
 static lv_obj_t *lblNfcReaderInfo = nullptr;
@@ -802,6 +885,8 @@ void renderDeviceDetailUI();
 void renderMaterialsListUI();
 void renderMaterialUnitsUI();
 void renderUnitDetailUI();
+void renderOrdersListUI();
+void renderOrderDetailUI();
 void renderNfcAssignUI();
 void openSettingsScreen(uint16_t tabIndex = 0);
 void openDevicesScreen();
@@ -809,6 +894,8 @@ void openDeviceDetailScreen(int deviceId, const String &initialTitle);
 void openMaterialsScreen();
 void openMaterialUnitsScreen(int materialId, const String &initialTitle);
 void openUnitDetailScreen(int unitId, const String &initialTitle, ActiveScreenId backTarget);
+void openOrdersScreen();
+void openOrderDetailScreen(int orderId, const String &initialTitle);
 void openNfcAssignScreen();
 void openNfcScreen();
 void openHomeScreen();
@@ -1999,6 +2086,167 @@ static void workerUnitAction(const TerminalConfig &c, int unitId, const String &
   }
 }
 
+static void workerFetchOrders(const TerminalConfig &c) {
+  auto fail = [&](const String &errMsg) {
+    if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+      netState.ordersError = errMsg;
+      netState.ordersReady = true;
+      netState.dirty = true;
+      xSemaphoreGive(netState.mtx);
+    }
+  };
+
+  if (c.fbToken.length() == 0) {
+    fail("NOT_PAIRED");
+    return;
+  }
+  if (!workerConnectWifi(c, false, false)) {
+    fail("Kein WLAN - bitte Einstellungen prüfen.");
+    return;
+  }
+
+  int code = -1;
+  String body;
+  if (!workerHttpRequest(c, false, buildForgeBaseUrl(c) + "/api/terminal/orders", c.fbToken, "", code, body, 10000)) {
+    fail("Ungültige ForgeBase-Adresse.");
+    return;
+  }
+
+  if (code != 200) {
+    if (code == 401) { fail("Token ungültig - bitte neu koppeln."); return; }
+    if (code == 403) { fail("Aufträge in ForgeBase nicht freigegeben."); return; }
+    if (code == 404) { fail("ForgeBase-Server unterstützt Aufträge noch nicht (Update nötig)."); return; }
+    fail(code < 0 ? workerDescribeHttpError(code) : ("Server-Fehler HTTP " + String(code)));
+    return;
+  }
+
+  JsonDocument doc;
+  if (deserializeJson(doc, body) != DeserializationError::Ok) {
+    fail("JSON-Fehler beim Lesen der Aufträge.");
+    return;
+  }
+
+  std::vector<TerminalOrderSummary> list;
+  JsonArray arr = doc["orders"].as<JsonArray>();
+  for (JsonObject obj : arr) {
+    TerminalOrderSummary o;
+    o.id                     = obj["id"] | 0;
+    o.orderNumber            = toLvglText(obj["order_number"] | "");
+    o.title                  = toLvglText(obj["title"] | "Auftrag");
+    o.customerName           = toLvglText(obj["customer_name"] | "");
+    o.priority               = obj["priority"] | "normal";
+    o.priorityLabel          = toLvglText(obj["priority_label"] | "Normal");
+    o.dueDate                = toLvglText(obj["due_date"] | "");
+    o.isOverdue              = obj["is_overdue"] | false;
+    o.positionsCount         = obj["positions_count"] | 0;
+    o.donePositionsCount     = obj["done_positions_count"] | 0;
+    o.printingPositionsCount = obj["printing_positions_count"] | 0;
+    o.printHoursText         = toLvglText(obj["print_hours_text"] | "");
+    o.weightText             = toLvglText(obj["weight_text"] | "");
+    o.deviceName             = toLvglText(obj["device_name"] | "");
+    o.materialName           = toLvglText(obj["material_name"] | "");
+    list.push_back(o);
+  }
+
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+    netState.orders = list;
+    netState.ordersError = "";
+    netState.ordersUpdatedMs = millis();
+    netState.lastBackendOk = true;
+    netState.ordersReady = true;
+    netState.dirty = true;
+    xSemaphoreGive(netState.mtx);
+  }
+}
+
+static void workerFetchOrderDetail(const TerminalConfig &c, int orderId) {
+  auto fail = [&](const String &errMsg) {
+    if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+      netState.orderDetail = TerminalOrderDetail();
+      netState.orderDetailError = errMsg;
+      netState.orderDetailReady = true;
+      netState.dirty = true;
+      xSemaphoreGive(netState.mtx);
+    }
+  };
+
+  if (c.fbToken.length() == 0) {
+    fail("Gerät ist nicht gekoppelt.");
+    return;
+  }
+  if (!workerConnectWifi(c, false, false)) {
+    fail("Kein WLAN.");
+    return;
+  }
+
+  int code = -1;
+  String body;
+  String url = buildForgeBaseUrl(c) + "/api/terminal/orders/" + String(orderId);
+  if (!workerHttpRequest(c, false, url, c.fbToken, "", code, body, 10000)) {
+    fail("Ungültige URL.");
+    return;
+  }
+
+  if (code != 200) {
+    if (code == 403) { fail("Aufträge in ForgeBase nicht freigegeben."); return; }
+    if (code == 404) { fail("Auftrag nicht gefunden."); return; }
+    fail(code < 0 ? workerDescribeHttpError(code) : ("Fehler HTTP " + String(code)));
+    return;
+  }
+
+  JsonDocument doc;
+  if (deserializeJson(doc, body) != DeserializationError::Ok) {
+    fail("JSON-Fehler bei Auftragsdetails.");
+    return;
+  }
+
+  TerminalOrderDetail det;
+  det.valid              = true;
+  det.id                 = doc["id"] | orderId;
+  det.orderNumber        = toLvglText(doc["order_number"] | "");
+  det.title              = toLvglText(doc["title"] | "Auftrag");
+  det.customerName       = toLvglText(doc["customer_name"] | "");
+  det.customerContact    = toLvglText(doc["customer_contact"] | "");
+  det.sourceLabel        = toLvglText(doc["source_label"] | "");
+  det.status             = doc["status"] | "active";
+  det.priority           = doc["priority"] | "normal";
+  det.priorityLabel      = toLvglText(doc["priority_label"] | "Normal");
+  det.dueDate            = toLvglText(doc["due_date"] | "");
+  det.isOverdue          = doc["is_overdue"] | false;
+  det.printHoursText     = toLvglText(doc["print_hours_text"] | "");
+  det.weightText         = toLvglText(doc["weight_text"] | "");
+  det.notes              = toLvglText(doc["notes"] | "");
+  det.positionsCount     = doc["positions_count"] | 0;
+  det.donePositionsCount = doc["done_positions_count"] | 0;
+
+  JsonArray posArr = doc["positions"].as<JsonArray>();
+  for (JsonObject pObj : posArr) {
+    TerminalOrderPosition p;
+    p.positionNumber  = pObj["position_number"] | 1;
+    p.title           = toLvglText(pObj["title"] | "Position");
+    p.categoryLabel   = toLvglText(pObj["category_label"] | "3D Druck");
+    p.status          = pObj["status"] | "open";
+    p.statusLabel     = toLvglText(pObj["status_label"] | "Offen");
+    p.quantity        = pObj["quantity"] | 1;
+    p.deviceName      = toLvglText(pObj["device_name"] | "");
+    p.materialSummary = toLvglText(pObj["material_summary"] | "");
+    p.colorHex        = pObj["color_hex"] | "";
+    p.printHoursText  = toLvglText(pObj["print_hours_text"] | "");
+    p.notes           = toLvglText(pObj["notes"] | "");
+    p.filesSummary    = toLvglText(pObj["files_summary"] | "");
+    det.positions.push_back(p);
+  }
+
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+    netState.orderDetail = det;
+    netState.orderDetailError = "";
+    netState.lastBackendOk = true;
+    netState.orderDetailReady = true;
+    netState.dirty = true;
+    xSemaphoreGive(netState.mtx);
+  }
+}
+
 static void workerSetOtaStatus(const String &msg, StatusTone tone, int pct = -1, bool busy = false, int overlayMode = -1) {
   // overlayMode: -1 = unveraendert, 0 = ausblenden, 1 = dunkles Vollbild-Overlay anzeigen
   if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
@@ -2487,24 +2735,27 @@ static void workerBootCheck(const TerminalConfig &c) {
   workerSetBootState(
     1, wifiOkTxt,
     1, beOkTxt,
-    0, String(devCount) + " Geräte geladen – lade Material & Update...",
+    0, String(devCount) + " Geräte geladen – lade Material, Aufträge & Update...",
     false
   );
 
   workerFetchMaterials(c, false);
+  workerFetchOrders(c);
   workerOtaCheck(c, true);
 
   int matTotal = 0;
+  size_t ordCount = 0;
   bool otaAvail = false;
   String otaVer;
   if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
     matTotal = netState.materialsTotalCount;
+    ordCount = netState.orders.size();
     otaAvail = netState.otaUpdateAvailable;
     otaVer = netState.otaLatestVersion;
     xSemaphoreGive(netState.mtx);
   }
 
-  String dataTxt = String(devCount) + " Geräte  |  " + String(matTotal) + " Materialien";
+  String dataTxt = String(devCount) + " Geräte  |  " + String(matTotal) + " Material  |  " + String(ordCount) + " Aufträge";
   if (otaAvail && otaVer.length() > 0) {
     dataTxt += "  |  Update v" + otaVer + " verfügbar";
   }
@@ -2573,6 +2824,12 @@ static void netWorkerTask(void *pvParameters) {
       case NET_JOB_FETCH_UNIT_DETAIL:
         workerFetchUnitDetail(c, devId);
         break;
+      case NET_JOB_FETCH_ORDERS:
+        workerFetchOrders(c);
+        break;
+      case NET_JOB_FETCH_ORDER_DETAIL:
+        workerFetchOrderDetail(c, devId);
+        break;
       case NET_JOB_NFC_LOOKUP:
         workerNfcLookup(c, pCode);
         break;
@@ -2589,6 +2846,7 @@ static void netWorkerTask(void *pvParameters) {
         if (workerConnectWifi(c, false, false) && c.fbToken.length() > 0) {
           workerFetchDevices(c);
           workerFetchMaterials(c, false);
+          workerFetchOrders(c);
           workerOtaCheck(c, true);
         } else if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
           netState.dirty = true;
@@ -3225,15 +3483,13 @@ void buildHomeScreen() {
     &lblTileMaterialSub
   );
 
-  // Reihe 1, Spalte 3: Aufträge (Platzhalter)
+  // Reihe 1, Spalte 3: Aktive Aufträge
   createAppTile(
     scrHome, startX + (tileW + gapX) * 2, startY, tileW, tileH,
     LV_SYMBOL_FILE, COL_AMBER,
-    "Aufträge", "Noch nicht umgesetzt",
-    [](lv_event_t *) {
-      showNfcToast(LV_SYMBOL_FILE "  Aufträge – Noch nicht umgesetzt", COL_AMBER, 2600);
-    },
-    nullptr, true
+    "Aufträge", "Aktive Aufträge",
+    [](lv_event_t *) { openOrdersScreen(); },
+    &lblTileOrdersSub
   );
 
   // Reihe 2, Spalte 1: TimeLine (Platzhalter)
@@ -3900,6 +4156,640 @@ void renderDeviceDetailUI() {
       else if (sl.remainingPercent >= 0 && sl.remainingPercent < 50) remCol = COL_AMBER;
       lv_obj_set_style_text_color(lRem, remCol, 0);
       lv_obj_align(lRem, LV_ALIGN_RIGHT_MID, -4, 0);
+    }
+  }
+}
+
+// ============================================================
+// SCREEN: AKTIVE AUFTRAEGE & AUFTRAGSDETAIL
+// ============================================================
+static lv_color_t orderPriorityColor(const String &prio) {
+  if (prio == "urgent") return COL_RED;
+  if (prio == "high")   return COL_AMBER;
+  if (prio == "low")    return COL_MUTED;
+  return COL_BLUE;
+}
+
+static lv_color_t positionStatusColor(const String &st) {
+  if (st == "done")     return COL_GREEN;
+  if (st == "printing") return COL_BLUE;
+  if (st == "sliced")   return COL_PURPLE;
+  if (st == "failed")   return COL_RED;
+  return COL_MUTED;
+}
+
+void buildOrdersScreen() {
+  scrOrders = lv_obj_create(nullptr);
+  lv_obj_set_style_bg_color(scrOrders, COL_BG, 0);
+  lv_obj_set_style_bg_opa(scrOrders, LV_OPA_COVER, 0);
+  lv_obj_clear_flag(scrOrders, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *header = createSubScreenHeader(
+    scrOrders,
+    "Aktive Aufträge",
+    [](lv_event_t *) { openHomeScreen(); }
+  );
+
+  lv_obj_t *btnRefresh = lv_btn_create(header);
+  lv_obj_set_size(btnRefresh, 146, 38);
+  lv_obj_align(btnRefresh, LV_ALIGN_RIGHT_MID, 0, 0);
+  lv_obj_set_style_bg_color(btnRefresh, COL_BLUE, 0);
+  lv_obj_set_style_radius(btnRefresh, 10, 0);
+  lv_obj_t *lRef = lv_label_create(btnRefresh);
+  lv_label_set_text(lRef, LV_SYMBOL_REFRESH "  Aktualisieren");
+  lv_obj_set_style_text_font(lRef, &fb_font_de_14, 0);
+  lv_obj_center(lRef);
+  lv_obj_add_event_cb(btnRefresh, [](lv_event_t *) {
+    if (enqueueNetJob(NET_JOB_FETCH_ORDERS, false)) {
+      if (lblOrdersStatus) {
+        lv_label_set_text(lblOrdersStatus, "Lade aktive Aufträge...");
+        lv_obj_set_style_text_color(lblOrdersStatus, COL_MUTED, 0);
+      }
+      lastOrdersAutoRefreshMs = millis();
+    }
+  }, LV_EVENT_CLICKED, nullptr);
+
+  // Info- & Filterleiste unter dem Header
+  lv_obj_t *infoBar = lv_obj_create(scrOrders);
+  lv_obj_set_size(infoBar, SCREEN_W - 24, 42);
+  lv_obj_align(infoBar, LV_ALIGN_TOP_MID, 0, 66);
+  lv_obj_set_style_bg_color(infoBar, COL_CARD, 0);
+  lv_obj_set_style_border_color(infoBar, COL_BORDER, 0);
+  lv_obj_set_style_border_width(infoBar, 1, 0);
+  lv_obj_set_style_radius(infoBar, 12, 0);
+  lv_obj_set_style_pad_hor(infoBar, 14, 0);
+  lv_obj_set_style_pad_ver(infoBar, 4, 0);
+  lv_obj_clear_flag(infoBar, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *pillFilter = lv_obj_create(infoBar);
+  lv_obj_set_size(pillFilter, LV_SIZE_CONTENT, 28);
+  lv_obj_align(pillFilter, LV_ALIGN_LEFT_MID, 0, 0);
+  lv_obj_set_style_bg_color(pillFilter, COL_BLUE, 0);
+  lv_obj_set_style_bg_opa(pillFilter, LV_OPA_20, 0);
+  lv_obj_set_style_border_color(pillFilter, COL_BLUE, 0);
+  lv_obj_set_style_border_width(pillFilter, 1, 0);
+  lv_obj_set_style_radius(pillFilter, 14, 0);
+  lv_obj_set_style_pad_hor(pillFilter, 12, 0);
+  lv_obj_set_style_pad_ver(pillFilter, 3, 0);
+  lv_obj_clear_flag(pillFilter, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_t *lF = lv_label_create(pillFilter);
+  lv_label_set_text(lF, LV_SYMBOL_PLAY "  Status: Aktiv");
+  lv_obj_set_style_text_font(lF, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lF, COL_BLUE, 0);
+  lv_obj_center(lF);
+
+  lblOrdersStatus = lv_label_create(infoBar);
+  lv_label_set_text(lblOrdersStatus, "");
+  lv_obj_set_style_text_font(lblOrdersStatus, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lblOrdersStatus, COL_MUTED, 0);
+  lv_obj_align(lblOrdersStatus, LV_ALIGN_RIGHT_MID, 0, 0);
+
+  // Scrollbare Auftragsliste
+  contOrdersList = lv_obj_create(scrOrders);
+  lv_obj_set_size(contOrdersList, SCREEN_W - 24, SCREEN_H - 116);
+  lv_obj_align(contOrdersList, LV_ALIGN_TOP_MID, 0, 112);
+  lv_obj_set_style_bg_opa(contOrdersList, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(contOrdersList, 0, 0);
+  lv_obj_set_style_pad_all(contOrdersList, 6, 0);
+  lv_obj_set_style_pad_row(contOrdersList, 12, 0);
+  lv_obj_set_flex_flow(contOrdersList, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_scroll_dir(contOrdersList, LV_DIR_VER);
+  lv_obj_clear_flag(contOrdersList, LV_OBJ_FLAG_SCROLL_ELASTIC);
+}
+
+void renderOrdersListUI() {
+  if (!contOrdersList) return;
+  lv_obj_clean(contOrdersList);
+
+  String err;
+  std::vector<TerminalOrderSummary> list;
+  uint32_t updatedMs = 0;
+
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+    err = netState.ordersError;
+    list = netState.orders;
+    updatedMs = netState.ordersUpdatedMs;
+    xSemaphoreGive(netState.mtx);
+  }
+
+  if (lblOrdersStatus) {
+    String st;
+    if (err.length() > 0 && err != "NOT_PAIRED") {
+      st = "Fehler";
+      lv_obj_set_style_text_color(lblOrdersStatus, COL_RED, 0);
+    } else if (cfg.autoRefreshSec > 0) {
+      st = String(list.size()) + (list.size() == 1 ? " aktiver Auftrag" : " aktive Aufträge")
+           + "  |  Auto: " + formatAutoRefreshLabel(cfg.autoRefreshSec);
+      lv_obj_set_style_text_color(lblOrdersStatus, COL_MUTED, 0);
+    } else {
+      st = String(list.size()) + (list.size() == 1 ? " aktiver Auftrag" : " aktive Aufträge")
+           + "  |  Manuell";
+      lv_obj_set_style_text_color(lblOrdersStatus, COL_MUTED, 0);
+    }
+    lv_label_set_text(lblOrdersStatus, st.c_str());
+    lv_obj_align(lblOrdersStatus, LV_ALIGN_RIGHT_MID, 0, 0);
+  }
+
+  if (err == "NOT_PAIRED") {
+    lv_obj_t *box = createStyledCard(contOrdersList, 744, 170);
+    lv_obj_t *l1 = lv_label_create(box);
+    lv_label_set_text(l1, "Dieses Terminal ist noch nicht mit ForgeBase gekoppelt.");
+    lv_obj_set_style_text_font(l1, &fb_font_de_20, 0);
+    lv_obj_set_style_text_color(l1, COL_AMBER, 0);
+    lv_obj_set_pos(l1, 8, 12);
+
+    lv_obj_t *l2 = lv_label_create(box);
+    lv_label_set_text(l2, "Erstelle in ForgeBase unter Einstellungen -> Externe Geräte einen 6-stelligen Code.");
+    lv_obj_set_style_text_font(l2, &fb_font_de_14, 0);
+    lv_obj_set_style_text_color(l2, COL_MUTED, 0);
+    lv_obj_set_pos(l2, 8, 48);
+
+    lv_obj_t *btnGo = lv_btn_create(box);
+    lv_obj_set_size(btnGo, 240, 46);
+    lv_obj_set_pos(btnGo, 8, 86);
+    lv_obj_set_style_bg_color(btnGo, COL_BLUE, 0);
+    lv_obj_set_style_radius(btnGo, 10, 0);
+    lv_obj_t *lGo = lv_label_create(btnGo);
+    lv_label_set_text(lGo, LV_SYMBOL_SETTINGS "  Jetzt koppeln");
+    lv_obj_center(lGo);
+    lv_obj_add_event_cb(btnGo, [](lv_event_t *) { openSettingsScreen(1); }, LV_EVENT_CLICKED, nullptr);
+    return;
+  }
+
+  if (err.length() > 0) {
+    lv_obj_t *box = createStyledCard(contOrdersList, 744, 110);
+    lv_obj_t *l1 = lv_label_create(box);
+    lv_label_set_text(l1, err.c_str());
+    lv_obj_set_style_text_font(l1, &fb_font_de_16, 0);
+    lv_obj_set_style_text_color(l1, COL_RED, 0);
+    lv_obj_center(l1);
+    return;
+  }
+
+  if (list.empty()) {
+    lv_obj_t *box = createStyledCard(contOrdersList, 744, 120);
+    lv_obj_t *l1 = lv_label_create(box);
+    lv_label_set_text(l1, updatedMs == 0 ? "Lade aktive Aufträge aus ForgeBase..." : "Aktuell keine aktiven Aufträge (Status: Aktiv).");
+    lv_obj_set_style_text_font(l1, &fb_font_de_16, 0);
+    lv_obj_set_style_text_color(l1, COL_MUTED, 0);
+    lv_obj_center(l1);
+    return;
+  }
+
+  uiOrders = list;
+
+  for (size_t i = 0; i < uiOrders.size(); i++) {
+    const auto &o = uiOrders[i];
+    bool hasProgBar = (o.positionsCount > 0);
+    lv_coord_t cardH = hasProgBar ? 124 : 96;
+
+    lv_obj_t *card = lv_btn_create(contOrdersList);
+    lv_obj_set_size(card, 744, cardH);
+    lv_obj_set_style_bg_color(card, COL_CARD, 0);
+    lv_obj_set_style_bg_color(card, COL_PRESSED, LV_STATE_PRESSED);
+    lv_obj_set_style_border_color(card, o.isOverdue ? COL_RED : COL_BORDER, 0);
+    lv_obj_set_style_border_width(card, o.isOverdue ? 2 : 1, 0);
+    lv_obj_set_style_radius(card, 16, 0);
+    lv_obj_set_style_shadow_width(card, 0, 0);
+    lv_obj_set_style_pad_all(card, 14, 0);
+    lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_color_t prioCol = orderPriorityColor(o.priority);
+
+    // Linker farbiger Prioritaets-Streifen
+    lv_obj_t *bar = lv_obj_create(card);
+    lv_obj_set_size(bar, 6, cardH - 28);
+    lv_obj_set_pos(bar, 0, 0);
+    lv_obj_set_style_bg_color(bar, o.isOverdue ? COL_RED : prioCol, 0);
+    lv_obj_set_style_border_width(bar, 0, 0);
+    lv_obj_set_style_radius(bar, 3, 0);
+    lv_obj_clear_flag(bar, LV_OBJ_FLAG_CLICKABLE);
+
+    // Auftragsnummer-Badge
+    lv_obj_t *numBadge = lv_obj_create(card);
+    lv_obj_set_size(numBadge, LV_SIZE_CONTENT, 26);
+    lv_obj_set_pos(numBadge, 18, 0);
+    lv_obj_set_style_bg_color(numBadge, COL_CARD_DARK, 0);
+    lv_obj_set_style_border_color(numBadge, COL_BORDER, 0);
+    lv_obj_set_style_border_width(numBadge, 1, 0);
+    lv_obj_set_style_radius(numBadge, 8, 0);
+    lv_obj_set_style_pad_hor(numBadge, 8, 0);
+    lv_obj_set_style_pad_ver(numBadge, 2, 0);
+    lv_obj_clear_flag(numBadge, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(numBadge, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_t *lNum = lv_label_create(numBadge);
+    lv_label_set_text(lNum, o.orderNumber.c_str());
+    lv_obj_set_style_text_font(lNum, &fb_font_de_14, 0);
+    lv_obj_set_style_text_color(lNum, COL_TEXT, 0);
+    lv_obj_center(lNum);
+    lv_obj_clear_flag(lNum, LV_OBJ_FLAG_CLICKABLE);
+
+    // Auftragstitel neben der Nummer
+    String shortTitle = o.title.length() > 38 ? (o.title.substring(0, 35) + "...") : o.title;
+    lv_obj_t *lTitle = lv_label_create(card);
+    lv_label_set_text(lTitle, shortTitle.c_str());
+    lv_obj_set_style_text_font(lTitle, &fb_font_de_18, 0);
+    lv_obj_set_style_text_color(lTitle, COL_TEXT, 0);
+    lv_obj_set_pos(lTitle, 118, 1);
+    lv_obj_clear_flag(lTitle, LV_OBJ_FLAG_CLICKABLE);
+
+    // Prioritaets-Pill rechts oben
+    lv_obj_t *pill = lv_obj_create(card);
+    lv_obj_set_size(pill, LV_SIZE_CONTENT, 28);
+    lv_obj_align(pill, LV_ALIGN_TOP_RIGHT, -24, 0);
+    lv_obj_set_style_bg_color(pill, prioCol, 0);
+    lv_obj_set_style_bg_opa(pill, LV_OPA_20, 0);
+    lv_obj_set_style_border_color(pill, prioCol, 0);
+    lv_obj_set_style_border_width(pill, 1, 0);
+    lv_obj_set_style_radius(pill, 14, 0);
+    lv_obj_set_style_pad_hor(pill, 10, 0);
+    lv_obj_set_style_pad_ver(pill, 3, 0);
+    lv_obj_clear_flag(pill, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(pill, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_t *lPill = lv_label_create(pill);
+    lv_label_set_text(lPill, o.priorityLabel.c_str());
+    lv_obj_set_style_text_font(lPill, &fb_font_de_12, 0);
+    lv_obj_set_style_text_color(lPill, prioCol, 0);
+    lv_obj_center(lPill);
+    lv_obj_clear_flag(lPill, LV_OBJ_FLAG_CLICKABLE);
+
+    // Meta-Zeile: Kunde, Faelligkeit, Drucker, Druckzeit & Gewicht
+    String meta;
+    if (o.customerName.length() > 0) meta += o.customerName;
+    if (o.dueDate.length() > 0) {
+      if (meta.length() > 0) meta += "  |  ";
+      meta += (o.isOverdue ? "Überfällig: " : "Fällig: ") + o.dueDate;
+    }
+    if (o.deviceName.length() > 0) {
+      if (meta.length() > 0) meta += "  |  ";
+      meta += o.deviceName;
+    }
+    if (o.printHoursText.length() > 0) {
+      if (meta.length() > 0) meta += "  |  ";
+      meta += o.printHoursText;
+    }
+    if (o.weightText.length() > 0) {
+      if (meta.length() > 0) meta += "  |  ";
+      meta += o.weightText;
+    }
+    if (meta.length() == 0) meta = "Aktiver Produktionsauftrag";
+    if (meta.length() > 78) meta = meta.substring(0, 75) + "...";
+
+    lv_obj_t *lMeta = lv_label_create(card);
+    lv_label_set_text(lMeta, meta.c_str());
+    lv_obj_set_style_text_font(lMeta, &fb_font_de_14, 0);
+    lv_obj_set_style_text_color(lMeta, o.isOverdue ? COL_RED : COL_MUTED, 0);
+    lv_obj_set_pos(lMeta, 18, 34);
+    lv_obj_clear_flag(lMeta, LV_OBJ_FLAG_CLICKABLE);
+
+    // Positions-Fortschrittsbalken unten
+    if (hasProgBar) {
+      int pct = (o.donePositionsCount * 100) / o.positionsCount;
+      lv_color_t barCol = (pct >= 100) ? COL_GREEN : (o.printingPositionsCount > 0 ? COL_BLUE : COL_AMBER);
+
+      lv_obj_t *progBar = lv_bar_create(card);
+      lv_obj_set_size(progBar, 430, 12);
+      lv_obj_set_pos(progBar, 18, 68);
+      lv_bar_set_range(progBar, 0, 100);
+      lv_bar_set_value(progBar, pct, LV_ANIM_OFF);
+      lv_obj_set_style_bg_color(progBar, COL_CARD_DARK, LV_PART_MAIN);
+      lv_obj_set_style_bg_color(progBar, barCol, LV_PART_INDICATOR);
+      lv_obj_set_style_radius(progBar, 6, LV_PART_MAIN);
+      lv_obj_set_style_radius(progBar, 6, LV_PART_INDICATOR);
+      lv_obj_clear_flag(progBar, LV_OBJ_FLAG_CLICKABLE);
+
+      String posTxt = String(o.donePositionsCount) + "/" + String(o.positionsCount) + " Pos. fertig";
+      if (o.printingPositionsCount > 0) {
+        posTxt += "  (" + String(o.printingPositionsCount) + " druckt)";
+      }
+      lv_obj_t *lPos = lv_label_create(card);
+      lv_label_set_text(lPos, posTxt.c_str());
+      lv_obj_set_style_text_font(lPos, &fb_font_de_14, 0);
+      lv_obj_set_style_text_color(lPos, COL_TEXT, 0);
+      lv_obj_set_pos(lPos, 462, 64);
+      lv_obj_clear_flag(lPos, LV_OBJ_FLAG_CLICKABLE);
+    }
+
+    // Chevron rechts
+    lv_obj_t *lArrow = lv_label_create(card);
+    lv_label_set_text(lArrow, LV_SYMBOL_RIGHT);
+    lv_obj_set_style_text_color(lArrow, COL_MUTED, 0);
+    lv_obj_align(lArrow, LV_ALIGN_RIGHT_MID, -2, 0);
+    lv_obj_clear_flag(lArrow, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_obj_add_event_cb(card, [](lv_event_t *e) {
+      size_t idx = (size_t)(uintptr_t)lv_event_get_user_data(e);
+      if (idx < uiOrders.size()) {
+        String hdr = uiOrders[idx].orderNumber + "  " + uiOrders[idx].title;
+        openOrderDetailScreen(uiOrders[idx].id, hdr);
+      }
+    }, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
+  }
+}
+
+void buildOrderDetailScreen() {
+  scrOrderDetail = lv_obj_create(nullptr);
+  lv_obj_set_style_bg_color(scrOrderDetail, COL_BG, 0);
+  lv_obj_set_style_bg_opa(scrOrderDetail, LV_OPA_COVER, 0);
+  lv_obj_clear_flag(scrOrderDetail, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *header = createSubScreenHeader(
+    scrOrderDetail,
+    "Auftragsdetails",
+    [](lv_event_t *) { openOrdersScreen(); },
+    &lblOrderDetailTitle
+  );
+
+  lv_obj_t *btnRef = lv_btn_create(header);
+  lv_obj_set_size(btnRef, 146, 38);
+  lv_obj_align(btnRef, LV_ALIGN_RIGHT_MID, 0, 0);
+  lv_obj_set_style_bg_color(btnRef, COL_BLUE, 0);
+  lv_obj_set_style_radius(btnRef, 10, 0);
+  lv_obj_t *lRef = lv_label_create(btnRef);
+  lv_label_set_text(lRef, LV_SYMBOL_REFRESH "  Aktualisieren");
+  lv_obj_set_style_text_font(lRef, &fb_font_de_14, 0);
+  lv_obj_center(lRef);
+  lv_obj_add_event_cb(btnRef, [](lv_event_t *) {
+    if (selectedOrderId > 0 && enqueueNetJob(NET_JOB_FETCH_ORDER_DETAIL, false, "", selectedOrderId)) {
+      if (lblOrderDetailStatus) lv_label_set_text(lblOrderDetailStatus, "Lade...");
+    }
+  }, LV_EVENT_CLICKED, nullptr);
+
+  lblOrderDetailStatus = lv_label_create(header);
+  lv_label_set_text(lblOrderDetailStatus, "");
+  lv_obj_set_style_text_font(lblOrderDetailStatus, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lblOrderDetailStatus, COL_MUTED, 0);
+  lv_obj_align_to(lblOrderDetailStatus, btnRef, LV_ALIGN_OUT_LEFT_MID, -14, 0);
+
+  contOrderDetailBody = lv_obj_create(scrOrderDetail);
+  lv_obj_set_size(contOrderDetailBody, SCREEN_W - 24, SCREEN_H - 74);
+  lv_obj_align(contOrderDetailBody, LV_ALIGN_TOP_MID, 0, 68);
+  lv_obj_set_style_bg_opa(contOrderDetailBody, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(contOrderDetailBody, 0, 0);
+  lv_obj_set_style_pad_all(contOrderDetailBody, 6, 0);
+  lv_obj_set_style_pad_row(contOrderDetailBody, 12, 0);
+  lv_obj_set_flex_flow(contOrderDetailBody, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_scroll_dir(contOrderDetailBody, LV_DIR_VER);
+  lv_obj_clear_flag(contOrderDetailBody, LV_OBJ_FLAG_SCROLL_ELASTIC);
+}
+
+void renderOrderDetailUI() {
+  if (!contOrderDetailBody) return;
+  lv_obj_clean(contOrderDetailBody);
+
+  String err;
+  TerminalOrderDetail det;
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+    err = netState.orderDetailError;
+    det = netState.orderDetail;
+    xSemaphoreGive(netState.mtx);
+  }
+
+  if (lblOrderDetailStatus) lv_label_set_text(lblOrderDetailStatus, "");
+
+  if (err.length() > 0) {
+    lv_obj_t *box = createStyledCard(contOrderDetailBody, 744, 110);
+    lv_obj_t *l = lv_label_create(box);
+    lv_label_set_text(l, err.c_str());
+    lv_obj_set_style_text_font(l, &fb_font_de_16, 0);
+    lv_obj_set_style_text_color(l, COL_RED, 0);
+    lv_obj_center(l);
+    return;
+  }
+
+  if (!det.valid) {
+    lv_obj_t *box = createStyledCard(contOrderDetailBody, 744, 110);
+    lv_obj_t *l = lv_label_create(box);
+    lv_label_set_text(l, "Lade Auftragsdetails & Positionen...");
+    lv_obj_set_style_text_font(l, &fb_font_de_16, 0);
+    lv_obj_set_style_text_color(l, COL_MUTED, 0);
+    lv_obj_center(l);
+    return;
+  }
+
+  if (lblOrderDetailTitle) {
+    String hdr = det.orderNumber;
+    if (det.title.length() > 0) {
+      String t = det.title.length() > 28 ? (det.title.substring(0, 25) + "...") : det.title;
+      hdr += "  -  " + t;
+    }
+    lv_label_set_text(lblOrderDetailTitle, hdr.c_str());
+  }
+
+  // Karte 1: Auftrags-Kopfdaten & Fortschritt
+  lv_obj_t *infoCard = createStyledCard(contOrderDetailBody, 744, LV_SIZE_CONTENT, 16);
+  lv_obj_set_flex_flow(infoCard, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_style_pad_row(infoCard, 8, 0);
+
+  lv_obj_t *topRow = lv_obj_create(infoCard);
+  lv_obj_set_size(topRow, 710, LV_SIZE_CONTENT);
+  lv_obj_set_style_bg_opa(topRow, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(topRow, 0, 0);
+  lv_obj_set_style_pad_all(topRow, 0, 0);
+  lv_obj_clear_flag(topRow, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *lHead = lv_label_create(topRow);
+  lv_label_set_text(lHead, det.title.c_str());
+  lv_label_set_long_mode(lHead, LV_LABEL_LONG_WRAP);
+  lv_obj_set_width(lHead, 560);
+  lv_obj_set_style_text_font(lHead, &fb_font_de_20, 0);
+  lv_obj_set_style_text_color(lHead, COL_TEXT, 0);
+  lv_obj_align(lHead, LV_ALIGN_LEFT_MID, 0, 0);
+
+  lv_color_t prioCol = orderPriorityColor(det.priority);
+  lv_obj_t *pill = lv_obj_create(topRow);
+  lv_obj_set_size(pill, LV_SIZE_CONTENT, 30);
+  lv_obj_align(pill, LV_ALIGN_RIGHT_MID, 0, 0);
+  lv_obj_set_style_bg_color(pill, prioCol, 0);
+  lv_obj_set_style_bg_opa(pill, LV_OPA_20, 0);
+  lv_obj_set_style_border_color(pill, prioCol, 0);
+  lv_obj_set_style_border_width(pill, 1, 0);
+  lv_obj_set_style_radius(pill, 15, 0);
+  lv_obj_set_style_pad_hor(pill, 12, 0);
+  lv_obj_set_style_pad_ver(pill, 4, 0);
+  lv_obj_clear_flag(pill, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_t *lPill = lv_label_create(pill);
+  lv_label_set_text(lPill, ("Priorität: " + det.priorityLabel).c_str());
+  lv_obj_set_style_text_font(lPill, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lPill, prioCol, 0);
+  lv_obj_center(lPill);
+
+  String line1;
+  if (det.customerName.length() > 0) line1 += "Kunde: " + det.customerName;
+  if (det.customerContact.length() > 0) {
+    if (line1.length() > 0) line1 += " (" + det.customerContact + ")";
+    else line1 += det.customerContact;
+  }
+  if (det.sourceLabel.length() > 0) {
+    if (line1.length() > 0) line1 += "  |  ";
+    line1 += "Kanal: " + det.sourceLabel;
+  }
+  if (line1.length() > 0) {
+    lv_obj_t *lCust = lv_label_create(infoCard);
+    lv_label_set_text(lCust, line1.c_str());
+    lv_label_set_long_mode(lCust, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(lCust, 710);
+    lv_obj_set_style_text_font(lCust, &fb_font_de_14, 0);
+    lv_obj_set_style_text_color(lCust, COL_MUTED, 0);
+  }
+
+  String line2;
+  if (det.dueDate.length() > 0) {
+    line2 += (det.isOverdue ? "Überfällig: " : "Fällig: ") + det.dueDate;
+  }
+  if (det.printHoursText.length() > 0) {
+    if (line2.length() > 0) line2 += "  |  ";
+    line2 += "Druckzeit: " + det.printHoursText;
+  }
+  if (det.weightText.length() > 0) {
+    if (line2.length() > 0) line2 += "  |  ";
+    line2 += "Gewicht: " + det.weightText;
+  }
+  if (det.positionsCount > 0) {
+    if (line2.length() > 0) line2 += "  |  ";
+    line2 += String(det.donePositionsCount) + "/" + String(det.positionsCount) + " Positionen fertig";
+  }
+  if (line2.length() > 0) {
+    lv_obj_t *lStat = lv_label_create(infoCard);
+    lv_label_set_text(lStat, line2.c_str());
+    lv_label_set_long_mode(lStat, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(lStat, 710);
+    lv_obj_set_style_text_font(lStat, &fb_font_de_14, 0);
+    lv_obj_set_style_text_color(lStat, det.isOverdue ? COL_RED : COL_TEXT, 0);
+  }
+
+  if (det.notes.length() > 0) {
+    lv_obj_t *noteBox = lv_obj_create(infoCard);
+    lv_obj_set_size(noteBox, 710, LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_color(noteBox, COL_CARD_DARK, 0);
+    lv_obj_set_style_border_color(noteBox, COL_BORDER, 0);
+    lv_obj_set_style_border_width(noteBox, 1, 0);
+    lv_obj_set_style_radius(noteBox, 10, 0);
+    lv_obj_set_style_pad_all(noteBox, 10, 0);
+    lv_obj_clear_flag(noteBox, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *lNote = lv_label_create(noteBox);
+    lv_label_set_text(lNote, ("Notiz: " + det.notes).c_str());
+    lv_label_set_long_mode(lNote, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(lNote, 686);
+    lv_obj_set_style_text_font(lNote, &fb_font_de_14, 0);
+    lv_obj_set_style_text_color(lNote, COL_TEXT, 0);
+  }
+
+  // Abschnitt: Positionen
+  lv_obj_t *posHeader = lv_label_create(contOrderDetailBody);
+  lv_label_set_text(posHeader, ("Positionen (" + String(det.positions.size()) + ")").c_str());
+  lv_obj_set_style_text_font(posHeader, &fb_font_de_16, 0);
+  lv_obj_set_style_text_color(posHeader, COL_TEXT, 0);
+
+  if (det.positions.empty()) {
+    lv_obj_t *emptyBox = createStyledCard(contOrderDetailBody, 744, 72);
+    lv_obj_t *lE = lv_label_create(emptyBox);
+    lv_label_set_text(lE, "Keine Positionen hinterlegt.");
+    lv_obj_set_style_text_color(lE, COL_MUTED, 0);
+    lv_obj_center(lE);
+    return;
+  }
+
+  for (const auto &p : det.positions) {
+    lv_obj_t *pCard = createStyledCard(contOrderDetailBody, 744, LV_SIZE_CONTENT, 14);
+    lv_obj_set_flex_flow(pCard, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(pCard, 6, 0);
+
+    // Kopfzeile der Position: Pos. 01 · 2x · Kategorie · Titel · Status-Pill
+    lv_obj_t *pTop = lv_obj_create(pCard);
+    lv_obj_set_size(pTop, 714, LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_opa(pTop, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(pTop, 0, 0);
+    lv_obj_set_style_pad_all(pTop, 0, 0);
+    lv_obj_clear_flag(pTop, LV_OBJ_FLAG_SCROLLABLE);
+
+    char posPrefix[32];
+    snprintf(posPrefix, sizeof(posPrefix), "Pos. %02d  (%dx)  ", p.positionNumber, p.quantity);
+    String pTitleFull = String(posPrefix) + p.title;
+    lv_obj_t *lPTitle = lv_label_create(pTop);
+    lv_label_set_text(lPTitle, pTitleFull.c_str());
+    lv_label_set_long_mode(lPTitle, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(lPTitle, 575);
+    lv_obj_set_style_text_font(lPTitle, &fb_font_de_16, 0);
+    lv_obj_set_style_text_color(lPTitle, COL_TEXT, 0);
+    lv_obj_align(lPTitle, LV_ALIGN_LEFT_MID, 0, 0);
+
+    lv_color_t stCol = positionStatusColor(p.status);
+    lv_obj_t *stPill = lv_obj_create(pTop);
+    lv_obj_set_size(stPill, LV_SIZE_CONTENT, 26);
+    lv_obj_align(stPill, LV_ALIGN_RIGHT_MID, 0, 0);
+    lv_obj_set_style_bg_color(stPill, stCol, 0);
+    lv_obj_set_style_bg_opa(stPill, LV_OPA_20, 0);
+    lv_obj_set_style_border_color(stPill, stCol, 0);
+    lv_obj_set_style_border_width(stPill, 1, 0);
+    lv_obj_set_style_radius(stPill, 13, 0);
+    lv_obj_set_style_pad_hor(stPill, 10, 0);
+    lv_obj_set_style_pad_ver(stPill, 2, 0);
+    lv_obj_clear_flag(stPill, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *lSt = lv_label_create(stPill);
+    lv_label_set_text(lSt, p.statusLabel.c_str());
+    lv_obj_set_style_text_font(lSt, &fb_font_de_12, 0);
+    lv_obj_set_style_text_color(lSt, stCol, 0);
+    lv_obj_center(lSt);
+
+    // Detailzeile 1: Kategorie, Drucker & Druckzeit
+    String d1 = p.categoryLabel;
+    if (p.deviceName.length() > 0) d1 += "  |  Drucker: " + p.deviceName;
+    if (p.printHoursText.length() > 0) d1 += "  |  " + p.printHoursText;
+    lv_obj_t *lD1 = lv_label_create(pCard);
+    lv_label_set_text(lD1, d1.c_str());
+    lv_obj_set_style_text_font(lD1, &fb_font_de_14, 0);
+    lv_obj_set_style_text_color(lD1, COL_MUTED, 0);
+
+    // Detailzeile 2: Material mit Farbpunkt (falls vorhanden)
+    if (p.materialSummary.length() > 0) {
+      lv_obj_t *matRow = lv_obj_create(pCard);
+      lv_obj_set_size(matRow, 714, LV_SIZE_CONTENT);
+      lv_obj_set_style_bg_opa(matRow, LV_OPA_TRANSP, 0);
+      lv_obj_set_style_border_width(matRow, 0, 0);
+      lv_obj_set_style_pad_all(matRow, 0, 0);
+      lv_obj_set_flex_flow(matRow, LV_FLEX_FLOW_ROW);
+      lv_obj_set_flex_align(matRow, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+      lv_obj_set_style_pad_column(matRow, 8, 0);
+      lv_obj_clear_flag(matRow, LV_OBJ_FLAG_SCROLLABLE);
+
+      if (p.colorHex.length() >= 4) {
+        lv_obj_t *dot = lv_obj_create(matRow);
+        lv_obj_set_size(dot, 14, 14);
+        lv_obj_set_style_bg_color(dot, parseHexColor(p.colorHex, COL_BLUE), 0);
+        lv_obj_set_style_border_color(dot, COL_BORDER, 0);
+        lv_obj_set_style_border_width(dot, 1, 0);
+        lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
+        lv_obj_clear_flag(dot, LV_OBJ_FLAG_SCROLLABLE);
+      }
+
+      lv_obj_t *lMat = lv_label_create(matRow);
+      lv_label_set_text(lMat, ("Material: " + p.materialSummary).c_str());
+      lv_label_set_long_mode(lMat, LV_LABEL_LONG_WRAP);
+      lv_obj_set_width(lMat, 680);
+      lv_obj_set_style_text_font(lMat, &fb_font_de_14, 0);
+      lv_obj_set_style_text_color(lMat, COL_TEXT, 0);
+    }
+
+    // Zugeordnete CAD-Dateien
+    if (p.filesSummary.length() > 0) {
+      lv_obj_t *lFiles = lv_label_create(pCard);
+      lv_label_set_text(lFiles, (String(LV_SYMBOL_FILE "  ") + p.filesSummary).c_str());
+      lv_label_set_long_mode(lFiles, LV_LABEL_LONG_WRAP);
+      lv_obj_set_width(lFiles, 710);
+      lv_obj_set_style_text_font(lFiles, &fb_font_de_12, 0);
+      lv_obj_set_style_text_color(lFiles, COL_BLUE, 0);
+    }
+
+    // Positionsnotiz
+    if (p.notes.length() > 0) {
+      lv_obj_t *lPNote = lv_label_create(pCard);
+      lv_label_set_text(lPNote, ("Hinweis: " + p.notes).c_str());
+      lv_label_set_long_mode(lPNote, LV_LABEL_LONG_WRAP);
+      lv_obj_set_width(lPNote, 710);
+      lv_obj_set_style_text_font(lPNote, &fb_font_de_12, 0);
+      lv_obj_set_style_text_color(lPNote, COL_MUTED, 0);
     }
   }
 }
@@ -7094,6 +7984,30 @@ void openUnitDetailScreen(int unitId, const String &initialTitle, ActiveScreenId
   enqueueNetJob(NET_JOB_FETCH_UNIT_DETAIL, false, "", unitId);
 }
 
+void openOrdersScreen() {
+  activeScreen = SCR_ORDERS;
+  lv_scr_load(scrOrders);
+  renderOrdersListUI();
+  lastOrdersAutoRefreshMs = millis();
+  if (cfg.fbToken.length() > 0) {
+    enqueueNetJob(NET_JOB_FETCH_ORDERS, false);
+  }
+}
+
+void openOrderDetailScreen(int orderId, const String &initialTitle) {
+  selectedOrderId = orderId;
+  activeScreen = SCR_ORDER_DETAIL;
+  if (lblOrderDetailTitle) lv_label_set_text(lblOrderDetailTitle, initialTitle.c_str());
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+    netState.orderDetail = TerminalOrderDetail();
+    netState.orderDetailError = "";
+    xSemaphoreGive(netState.mtx);
+  }
+  lv_scr_load(scrOrderDetail);
+  renderOrderDetailUI();
+  enqueueNetJob(NET_JOB_FETCH_ORDER_DETAIL, false, "", orderId);
+}
+
 void openNfcAssignScreen() {
   activeScreen = SCR_NFC_ASSIGN;
   lv_scr_load(scrNfcAssign);
@@ -7225,6 +8139,9 @@ void updateHomeStatusUI() {
   int matLow = 0;
   int matDrying = 0;
   uint32_t matUpdatedMs = 0;
+  size_t ordCount = 0;
+  size_t ordOverdue = 0;
+  uint32_t ordUpdatedMs = 0;
 
   if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
     backendOk = netState.lastBackendOk;
@@ -7234,6 +8151,11 @@ void updateHomeStatusUI() {
     matLow = netState.materialsLowCount;
     matDrying = netState.materialsDryingCount;
     matUpdatedMs = netState.materialsUpdatedMs;
+    ordCount = netState.orders.size();
+    ordUpdatedMs = netState.ordersUpdatedMs;
+    for (const auto &o : netState.orders) {
+      if (o.isOverdue) ordOverdue++;
+    }
     for (const auto &d : netState.devices) {
       if (d.isOnline) onlineCount++;
       if (d.liveStatus == "printing") printingCount++;
@@ -7304,6 +8226,30 @@ void updateHomeStatusUI() {
     } else {
       lv_label_set_text(lblTileMaterialSub, "Bestand, Spulen & NFC");
       lv_obj_set_style_text_color(lblTileMaterialSub, COL_MUTED, 0);
+    }
+  }
+
+  if (lblTileOrdersSub) {
+    if (cfg.fbToken.length() == 0) {
+      lv_label_set_text(lblTileOrdersSub, "Zuerst in Einstellungen koppeln");
+      lv_obj_set_style_text_color(lblTileOrdersSub, COL_MUTED, 0);
+    } else if (ordUpdatedMs > 0) {
+      if (ordCount == 0) {
+        lv_label_set_text(lblTileOrdersSub, "Keine aktiven Aufträge");
+        lv_obj_set_style_text_color(lblTileOrdersSub, COL_MUTED, 0);
+      } else {
+        String s = String(ordCount) + (ordCount == 1 ? " aktiver Auftrag" : " aktive Aufträge");
+        if (ordOverdue > 0) {
+          s += "  (" + String(ordOverdue) + " überfällig)";
+          lv_obj_set_style_text_color(lblTileOrdersSub, COL_RED, 0);
+        } else {
+          lv_obj_set_style_text_color(lblTileOrdersSub, COL_AMBER, 0);
+        }
+        lv_label_set_text(lblTileOrdersSub, s.c_str());
+      }
+    } else {
+      lv_label_set_text(lblTileOrdersSub, "Aktive Aufträge");
+      lv_obj_set_style_text_color(lblTileOrdersSub, COL_MUTED, 0);
     }
   }
 
@@ -7512,6 +8458,8 @@ static void rebuildAllScreensForTheme() {
   lv_obj_t *oldMats     = scrMaterials;
   lv_obj_t *oldMatUnits = scrMaterialUnits;
   lv_obj_t *oldUnitDet  = scrUnitDetail;
+  lv_obj_t *oldOrders   = scrOrders;
+  lv_obj_t *oldOrdDet   = scrOrderDetail;
   lv_obj_t *oldNfcAss   = scrNfcAssign;
   lv_obj_t *oldNfc      = scrNfc;
   lv_obj_t *oldSettings = scrSettings;
@@ -7538,6 +8486,8 @@ static void rebuildAllScreensForTheme() {
   buildMaterialsScreen();
   buildMaterialUnitsScreen();
   buildUnitDetailScreen();
+  buildOrdersScreen();
+  buildOrderDetailScreen();
   buildNfcAssignScreen();
   buildNfcScreen();
   buildSettingsScreen();
@@ -7562,6 +8512,8 @@ static void rebuildAllScreensForTheme() {
   if (oldMats)     lv_obj_del(oldMats);
   if (oldMatUnits) lv_obj_del(oldMatUnits);
   if (oldUnitDet)  lv_obj_del(oldUnitDet);
+  if (oldOrders)   lv_obj_del(oldOrders);
+  if (oldOrdDet)   lv_obj_del(oldOrdDet);
   if (oldNfcAss)   lv_obj_del(oldNfcAss);
   if (oldNfc)      lv_obj_del(oldNfc);
   if (oldSettings) lv_obj_del(oldSettings);
@@ -7639,6 +8591,8 @@ void setup() {
   buildMaterialsScreen();
   buildMaterialUnitsScreen();
   buildUnitDetailScreen();
+  buildOrdersScreen();
+  buildOrderDetailScreen();
   buildNfcAssignScreen();
   buildNfcScreen();
   buildSettingsScreen();
@@ -7690,6 +8644,8 @@ void loop() {
   bool needDryingRender = false;
   bool needMatUnitsRender = false;
   bool needUnitDetailRender = false;
+  bool needOrdersRender = false;
+  bool needOrderDetailRender = false;
   bool didNfcLookup = false;
   bool nfcLookupFound = false;
   bool didUnitAction = false;
@@ -7747,6 +8703,14 @@ void loop() {
       if (netState.unitDetailReady) {
         netState.unitDetailReady = false;
         needUnitDetailRender = true;
+      }
+      if (netState.ordersReady) {
+        netState.ordersReady = false;
+        needOrdersRender = true;
+      }
+      if (netState.orderDetailReady) {
+        netState.orderDetailReady = false;
+        needOrderDetailRender = true;
       }
       if (netState.nfcLookupReady) {
         netState.nfcLookupReady = false;
@@ -7819,6 +8783,12 @@ void loop() {
   }
   if (needUnitDetailRender && activeScreen == SCR_UNIT_DETAIL) {
     renderUnitDetailUI();
+  }
+  if (needOrdersRender && activeScreen == SCR_ORDERS) {
+    renderOrdersListUI();
+  }
+  if (needOrderDetailRender && activeScreen == SCR_ORDER_DETAIL) {
+    renderOrderDetailUI();
   }
   if (didNfcLookup) {
     if (nfcLookupFound) {
@@ -7918,6 +8888,14 @@ void loop() {
     if ((millis() - lastDevicesAutoRefreshMs) >= (uint32_t)cfg.autoRefreshSec * 1000UL) {
       lastDevicesAutoRefreshMs = millis();
       enqueueNetJob(NET_JOB_FETCH_DEVICES, false);
+    }
+  }
+
+  // Auto-Refresh für aktive Aufträge (nur wenn Auftragsliste offen & Display wach!)
+  if (!screenIsSleeping && activeScreen == SCR_ORDERS && cfg.autoRefreshSec > 0 && cfg.fbToken.length() > 0) {
+    if ((millis() - lastOrdersAutoRefreshMs) >= (uint32_t)cfg.autoRefreshSec * 1000UL) {
+      lastOrdersAutoRefreshMs = millis();
+      enqueueNetJob(NET_JOB_FETCH_ORDERS, false);
     }
   }
 
