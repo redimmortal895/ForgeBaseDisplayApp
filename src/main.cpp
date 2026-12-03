@@ -4388,9 +4388,9 @@ void renderOrdersListUI() {
     String shortTitle = o.title.length() > 38 ? (o.title.substring(0, 35) + "...") : o.title;
     lv_obj_t *lTitle = lv_label_create(card);
     lv_label_set_text(lTitle, shortTitle.c_str());
-    lv_obj_set_style_text_font(lTitle, &fb_font_de_18, 0);
+    lv_obj_set_style_text_font(lTitle, &fb_font_de_20, 0);
     lv_obj_set_style_text_color(lTitle, COL_TEXT, 0);
-    lv_obj_set_pos(lTitle, 118, 1);
+    lv_obj_set_pos(lTitle, 118, 0);
     lv_obj_clear_flag(lTitle, LV_OBJ_FLAG_CLICKABLE);
 
     // Prioritaets-Pill rechts oben
