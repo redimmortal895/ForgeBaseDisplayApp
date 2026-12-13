@@ -30,7 +30,13 @@ jobs:
         run: pip install -U platformio "esptool<5"
 
       - name: Firmware kompilieren (Waveshare ESP32-S3-Touch-LCD-7)
-        run: pio run -e waveshare-esp32s3-touch-lcd-7
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          echo "Kompiliere Firmware für Version: $VERSION (Tag: $TAG)"
+          PLATFORMIO_BUILD_FLAGS="-DTERMINAL_FW_VERSION=\\\"${VERSION}\\\"" pio run -e waveshare-esp32s3-touch-lcd-7
 
       - name: OTA-Binary, Full-Image & Manifest erzeugen
         id: pack

@@ -29,7 +29,9 @@
 #include "fb_fonts_de.h"
 #include "pn532_uart.h"
 
-#define TERMINAL_FW_VERSION "0.6.4"
+#ifndef TERMINAL_FW_VERSION
+#define TERMINAL_FW_VERSION "0.6.5"
+#endif
 
 // ============================================================
 // PERSISTENTE EINSTELLUNGEN (NVS / Preferences)
