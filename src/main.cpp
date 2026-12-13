@@ -94,6 +94,16 @@ static inline lv_color_t colPillNeutBg()  { return cfg.lightMode ? lv_color_hex(
 // ============================================================
 // DATENMODELLE FUER GERAETELISTE & DETAILANSICHT
 // ============================================================
+struct TerminalDeviceSlotBrief {
+  int headIndex = 0;
+  bool loaded = false;
+  int unitId = 0;
+  String materialName;
+  String colorName;
+  float remainingAmount = -1.0f;
+  String unitLabel = "g";
+};
+
 struct TerminalDeviceSummary {
   int id = 0;
   String name;
@@ -109,6 +119,7 @@ struct TerminalDeviceSummary {
   String timeTotal;
   int toolheadsCount = 1;
   int loadedHeadsCount = 0;
+  std::vector<TerminalDeviceSlotBrief> slots;
 };
 
 struct TerminalFilamentSlot {
@@ -1736,6 +1747,20 @@ static void workerFetchDevices(const TerminalConfig &c) {
     d.timeTotal        = toLvglText(obj["time_total_text"] | "");
     d.toolheadsCount   = obj["toolheads_count"] | 1;
     d.loadedHeadsCount = obj["loaded_heads_count"] | 0;
+    JsonArray slotArr = obj["slots"].as<JsonArray>();
+    if (!slotArr.isNull()) {
+      for (JsonObject sObj : slotArr) {
+        TerminalDeviceSlotBrief sb;
+        sb.headIndex       = sObj["head_index"] | 0;
+        sb.loaded          = sObj["loaded"] | false;
+        sb.unitId          = sObj["unit_id"].isNull() ? 0 : (sObj["unit_id"] | 0);
+        sb.materialName    = toLvglText(sObj["material_name"] | "");
+        sb.colorName       = toLvglText(sObj["color"] | "");
+        sb.remainingAmount = sObj["remaining_amount"].isNull() ? -1.0f : (sObj["remaining_amount"] | -1.0f);
+        sb.unitLabel       = toLvglText(sObj["unit_label"] | "g");
+        d.slots.push_back(sb);
+      }
+    }
     list.push_back(d);
   }
 
@@ -6192,6 +6217,83 @@ static void openStatusActionModal() {
   lv_obj_add_event_cb(btnCan, [](lv_event_t *) { closeUnitModal(); }, LV_EVENT_CLICKED, nullptr);
 }
 
+static int pendingOverwriteDevId = 0;
+static int pendingOverwriteHeadIdx = 0;
+
+static void openLoadDeviceModal();
+
+static void openConfirmOverwriteSlotModal(
+    int devId,
+    const String &devName,
+    int headIdx,
+    const String &occupiedDesc) {
+  closeUnitModal();
+  pendingOverwriteDevId = devId;
+  pendingOverwriteHeadIdx = headIdx;
+
+  unitModalOverlay = lv_obj_create(scrUnitDetail);
+  lv_obj_set_size(unitModalOverlay, SCREEN_W, SCREEN_H);
+  lv_obj_set_pos(unitModalOverlay, 0, 0);
+  lv_obj_set_style_bg_color(unitModalOverlay, lv_color_hex(0x020617), 0);
+  lv_obj_set_style_bg_opa(unitModalOverlay, LV_OPA_80, 0);
+  lv_obj_set_style_border_width(unitModalOverlay, 0, 0);
+  lv_obj_set_style_radius(unitModalOverlay, 0, 0);
+  lv_obj_clear_flag(unitModalOverlay, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *box = createStyledCard(unitModalOverlay, 580, 270);
+  lv_obj_center(box);
+  lv_obj_set_style_border_color(box, COL_RED, 0);
+  lv_obj_set_style_border_width(box, 2, 0);
+
+  lv_obj_t *lH = lv_label_create(box);
+  lv_label_set_text(lH, LV_SYMBOL_WARNING "  Slot bereits belegt - Material ersetzen?");
+  lv_obj_set_style_text_font(lH, &fb_font_de_20, 0);
+  lv_obj_set_style_text_color(lH, COL_RED, 0);
+  lv_obj_set_pos(lH, 4, 4);
+
+  String newMat = uiUnitDetail.materialName.length() > 0 ? uiUnitDetail.materialName : "diesem Material";
+  String msg = "In " + devName + " - T" + String(headIdx) + " (Kopf " + String(headIdx + 1) + ") ist aktuell\n";
+  msg += occupiedDesc + " geladen.\n\n";
+  msg += "Entladen/freigeben und durch " + newMat + " ersetzen?";
+
+  lv_obj_t *lBody = lv_label_create(box);
+  lv_label_set_long_mode(lBody, LV_LABEL_LONG_WRAP);
+  lv_obj_set_width(lBody, 536);
+  lv_label_set_text(lBody, msg.c_str());
+  lv_obj_set_style_text_font(lBody, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lBody, COL_TEXT, 0);
+  lv_obj_set_style_text_line_space(lBody, 4, 0);
+  lv_obj_set_pos(lBody, 4, 48);
+
+  lv_obj_t *btnCancel = lv_btn_create(box);
+  lv_obj_set_size(btnCancel, 220, 48);
+  lv_obj_align(btnCancel, LV_ALIGN_BOTTOM_LEFT, 4, -4);
+  lv_obj_set_style_bg_color(btnCancel, COL_BORDER, 0);
+  lv_obj_set_style_radius(btnCancel, 10, 0);
+  lv_obj_t *lCan = lv_label_create(btnCancel);
+  lv_label_set_text(lCan, "Abbrechen");
+  lv_obj_set_style_text_font(lCan, &fb_font_de_16, 0);
+  lv_obj_set_style_text_color(lCan, COL_TEXT, 0);
+  lv_obj_center(lCan);
+  lv_obj_add_event_cb(btnCancel, [](lv_event_t *) { openLoadDeviceModal(); }, LV_EVENT_CLICKED, nullptr);
+
+  lv_obj_t *btnOk = lv_btn_create(box);
+  lv_obj_set_size(btnOk, 290, 48);
+  lv_obj_align(btnOk, LV_ALIGN_BOTTOM_RIGHT, -4, -4);
+  lv_obj_set_style_bg_color(btnOk, COL_RED, 0);
+  lv_obj_set_style_radius(btnOk, 10, 0);
+  lv_obj_t *lOk = lv_label_create(btnOk);
+  lv_label_set_text(lOk, LV_SYMBOL_OK "  Ersetzen & zuweisen");
+  lv_obj_set_style_text_font(lOk, &fb_font_de_16, 0);
+  lv_obj_set_style_text_color(lOk, COL_WHITE, 0);
+  lv_obj_center(lOk);
+  lv_obj_add_event_cb(btnOk, [](lv_event_t *) {
+    String body = "{\"action\":\"load_device\",\"device_id\":" + String(pendingOverwriteDevId) +
+                  ",\"head_index\":" + String(pendingOverwriteHeadIdx) + "}";
+    sendUnitActionJson(uiUnitDetail.unitId, body, "Ersetze Material im Slot...");
+  }, LV_EVENT_CLICKED, nullptr);
+}
+
 static void openLoadDeviceModal() {
   closeUnitModal();
   std::vector<TerminalDeviceSummary> devs;
@@ -6209,7 +6311,7 @@ static void openLoadDeviceModal() {
   lv_obj_set_style_radius(unitModalOverlay, 0, 0);
   lv_obj_clear_flag(unitModalOverlay, LV_OBJ_FLAG_SCROLLABLE);
 
-  lv_obj_t *box = createStyledCard(unitModalOverlay, 640, 410);
+  lv_obj_t *box = createStyledCard(unitModalOverlay, 640, 420);
   lv_obj_center(box);
 
   lv_obj_t *lH = lv_label_create(box);
@@ -6217,6 +6319,12 @@ static void openLoadDeviceModal() {
   lv_obj_set_style_text_font(lH, &fb_font_de_20, 0);
   lv_obj_set_style_text_color(lH, COL_TEXT, 0);
   lv_obj_align(lH, LV_ALIGN_TOP_LEFT, 4, 0);
+
+  lv_obj_t *lLeg = lv_label_create(box);
+  lv_label_set_text(lLeg, "Grün = Frei   |   Rot = Belegt (Voll)");
+  lv_obj_set_style_text_font(lLeg, &fb_font_de_12, 0);
+  lv_obj_set_style_text_color(lLeg, COL_MUTED, 0);
+  lv_obj_align(lLeg, LV_ALIGN_TOP_LEFT, 4, 28);
 
   lv_obj_t *btnClose = lv_btn_create(box);
   lv_obj_set_size(btnClose, 120, 36);
@@ -6230,8 +6338,8 @@ static void openLoadDeviceModal() {
   lv_obj_add_event_cb(btnClose, [](lv_event_t *) { closeUnitModal(); }, LV_EVENT_CLICKED, nullptr);
 
   lv_obj_t *cont = lv_obj_create(box);
-  lv_obj_set_size(cont, 608, 330);
-  lv_obj_align(cont, LV_ALIGN_TOP_MID, 0, 44);
+  lv_obj_set_size(cont, 608, 326);
+  lv_obj_align(cont, LV_ALIGN_TOP_MID, 0, 50);
   lv_obj_set_style_bg_opa(cont, LV_OPA_TRANSP, 0);
   lv_obj_set_style_border_width(cont, 0, 0);
   lv_obj_set_style_pad_all(cont, 4, 0);
@@ -6263,26 +6371,52 @@ static void openLoadDeviceModal() {
 
   for (const auto &d : devs) {
     int heads = d.toolheadsCount < 1 ? 1 : (d.toolheadsCount > 6 ? 6 : d.toolheadsCount);
-    lv_obj_t *row = createStyledCard(cont, 588, 66, 12);
+    lv_obj_t *row = createStyledCard(cont, 588, 74, 12);
     lv_obj_set_style_bg_color(row, COL_CARD_DARK, 0);
     lv_obj_set_style_pad_all(row, 10, 0);
 
     lv_obj_t *lD = lv_label_create(row);
-    String dn = d.name.length() > 26 ? (d.name.substring(0, 23) + "...") : d.name;
+    String dn = d.name.length() > 22 ? (d.name.substring(0, 19) + "...") : d.name;
     lv_label_set_text(lD, dn.c_str());
     lv_obj_set_style_text_font(lD, &fb_font_de_16, 0);
     lv_obj_set_style_text_color(lD, COL_TEXT, 0);
-    lv_obj_align(lD, LV_ALIGN_LEFT_MID, 4, 0);
+    lv_obj_align(lD, LV_ALIGN_LEFT_MID, 4, -8);
+
+    int freeCnt = 0;
+    for (int h = 0; h < heads; h++) {
+      bool isLoaded = false;
+      for (const auto &sb : d.slots) {
+        if (sb.headIndex == h) { isLoaded = sb.loaded; break; }
+      }
+      if (!isLoaded) freeCnt++;
+    }
+    lv_obj_t *lSub = lv_label_create(row);
+    String subTxt = String(freeCnt) + "/" + String(heads) + " frei";
+    lv_label_set_text(lSub, subTxt.c_str());
+    lv_obj_set_style_text_font(lSub, &fb_font_de_12, 0);
+    lv_obj_set_style_text_color(lSub, freeCnt > 0 ? COL_GREEN : COL_RED, 0);
+    lv_obj_align(lSub, LV_ALIGN_LEFT_MID, 4, 12);
 
     for (int h = 0; h < heads; h++) {
+      bool isLoaded = false;
+      bool isOwn = false;
+      for (const auto &sb : d.slots) {
+        if (sb.headIndex == h) {
+          isLoaded = sb.loaded;
+          isOwn = sb.loaded && sb.unitId > 0 && sb.unitId == uiUnitDetail.unitId;
+          break;
+        }
+      }
       lv_obj_t *bh = lv_btn_create(row);
-      lv_obj_set_size(bh, 54, 38);
-      lv_obj_align(bh, LV_ALIGN_RIGHT_MID, -(heads - 1 - h) * 60, 0);
-      lv_obj_set_style_bg_color(bh, COL_BLUE, 0);
+      lv_obj_set_size(bh, 60, 44);
+      lv_obj_align(bh, LV_ALIGN_RIGHT_MID, -(heads - 1 - h) * 66, 0);
+      lv_obj_set_style_bg_color(bh, isOwn ? COL_BLUE : (isLoaded ? COL_RED : COL_GREEN), 0);
       lv_obj_set_style_radius(bh, 8, 0);
       lv_obj_t *lh = lv_label_create(bh);
-      lv_label_set_text(lh, ("T" + String(h)).c_str());
-      lv_obj_set_style_text_font(lh, &fb_font_de_14, 0);
+      String btnLbl = "T" + String(h) + "\n" + (isOwn ? "Aktiv" : (isLoaded ? "Voll" : "Frei"));
+      lv_label_set_text(lh, btnLbl.c_str());
+      lv_obj_set_style_text_font(lh, &fb_font_de_12, 0);
+      lv_obj_set_style_text_align(lh, LV_TEXT_ALIGN_CENTER, 0);
       lv_obj_set_style_text_color(lh, COL_WHITE, 0);
       lv_obj_center(lh);
       uint32_t packed = (((uint32_t)d.id) << 8) | ((uint32_t)h & 0xFF);
@@ -6290,6 +6424,35 @@ static void openLoadDeviceModal() {
         uint32_t pk = (uint32_t)(uintptr_t)lv_event_get_user_data(e);
         int devId = (int)(pk >> 8);
         int hIdx  = (int)(pk & 0xFF);
+        bool occupiedByOther = false;
+        String devName = "Drucker";
+        String occDesc = "ein anderes Material";
+        if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(80)) == pdTRUE) {
+          for (const auto &devItem : netState.devices) {
+            if (devItem.id == devId) {
+              devName = devItem.name;
+              for (const auto &sb : devItem.slots) {
+                if (sb.headIndex == hIdx && sb.loaded && sb.unitId != uiUnitDetail.unitId) {
+                  occupiedByOther = true;
+                  occDesc = sb.materialName.length() > 0 ? sb.materialName : "Material";
+                  if (sb.colorName.length() > 0 && occDesc.indexOf(sb.colorName) < 0) {
+                    occDesc += " " + sb.colorName;
+                  }
+                  if (sb.remainingAmount >= 0.0f) {
+                    occDesc += " - " + String((int)roundf(sb.remainingAmount)) + " " + (sb.unitLabel.length() > 0 ? sb.unitLabel : "g");
+                  }
+                  break;
+                }
+              }
+              break;
+            }
+          }
+          xSemaphoreGive(netState.mtx);
+        }
+        if (occupiedByOther) {
+          openConfirmOverwriteSlotModal(devId, devName, hIdx, occDesc);
+          return;
+        }
         String body = "{\"action\":\"load_device\",\"device_id\":" + String(devId) + ",\"head_index\":" + String(hIdx) + "}";
         sendUnitActionJson(uiUnitDetail.unitId, body, "Lade Spule in Gerät...");
       }, LV_EVENT_CLICKED, (void *)(uintptr_t)packed);
