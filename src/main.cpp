@@ -6030,12 +6030,28 @@ void renderMaterialUnitsUI() {
 // ============================================================
 // SCREEN 4c: SPULEN-DETAILANSICHT & WERKSTATT-AKTIONEN
 // ============================================================
+static lv_obj_t *weightModeConsumeBtn = nullptr;
+static lv_obj_t *weightModeConsumeLbl = nullptr;
+static lv_obj_t *weightModeSetBtn = nullptr;
+static lv_obj_t *weightModeSetLbl = nullptr;
+static lv_obj_t *weightPreviewLbl = nullptr;
+static lv_obj_t *weightSaveBtn = nullptr;
+static lv_obj_t *weightSaveBtnLbl = nullptr;
+static int weightModalMode = 0; // 0 = Verbrauch, 1 = Neues Rollengewicht
+
 static void closeUnitModal() {
   if (unitModalOverlay) {
     lv_obj_del(unitModalOverlay);
     unitModalOverlay = nullptr;
     unitWeightTa = nullptr;
     unitWeightKb = nullptr;
+    weightModeConsumeBtn = nullptr;
+    weightModeConsumeLbl = nullptr;
+    weightModeSetBtn = nullptr;
+    weightModeSetLbl = nullptr;
+    weightPreviewLbl = nullptr;
+    weightSaveBtn = nullptr;
+    weightSaveBtnLbl = nullptr;
     dryingModalDurLbl = nullptr;
     dryingModalTempLbl = nullptr;
     dryingModalStartBtnLbl = nullptr;
@@ -6051,8 +6067,164 @@ static void sendUnitActionJson(int unitId, const String &jsonBody, const char *b
   enqueueNetJob(NET_JOB_UNIT_ACTION, false, jsonBody, unitId);
 }
 
+static bool parseWeightModalInput(float &outVal) {
+  if (!unitWeightTa) return false;
+  String raw = String(lv_textarea_get_text(unitWeightTa));
+  raw.trim();
+  if (raw.length() == 0) return false;
+  raw.replace(",", ".");
+  // Nur gültige Zahl mit max. einem Dezimalpunkt akzeptieren
+  bool hasDigit = false;
+  int dots = 0;
+  for (size_t i = 0; i < raw.length(); i++) {
+    char ch = raw[i];
+    if (ch >= '0' && ch <= '9') {
+      hasDigit = true;
+    } else if (ch == '.') {
+      dots++;
+      if (dots > 1) return false;
+    } else if (ch == '-' && i == 0) {
+      // negatives Vorzeichen zum Validieren zulassen
+    } else {
+      return false;
+    }
+  }
+  if (!hasDigit) return false;
+  outVal = raw.toFloat();
+  return true;
+}
+
+static String fmtWeightNum(float v) {
+  float r = roundf(v * 10.0f) / 10.0f;
+  if (fabsf(r - roundf(r)) < 0.05f) {
+    return String((int)roundf(r));
+  }
+  String s = String(r, 1);
+  s.replace(".", ",");
+  return s;
+}
+
+static void refreshWeightModalUi() {
+  String unitLbl = uiUnitDetail.unitLabel.length() > 0 ? uiUnitDetail.unitLabel : "g";
+  float curRem = uiUnitDetail.remainingAmount > 0.0f ? uiUnitDetail.remainingAmount : 0.0f;
+
+  // Toggle-Buttons einfärben
+  if (weightModeConsumeBtn && weightModeConsumeLbl) {
+    bool act = (weightModalMode == 0);
+    lv_obj_set_style_bg_color(weightModeConsumeBtn, act ? COL_BLUE : COL_CARD_DARK, 0);
+    lv_obj_set_style_border_color(weightModeConsumeBtn, act ? COL_BLUE : COL_BORDER, 0);
+    lv_obj_set_style_text_color(weightModeConsumeLbl, act ? COL_WHITE : COL_MUTED, 0);
+  }
+  if (weightModeSetBtn && weightModeSetLbl) {
+    bool act = (weightModalMode == 1);
+    lv_obj_set_style_bg_color(weightModeSetBtn, act ? COL_BLUE : COL_CARD_DARK, 0);
+    lv_obj_set_style_border_color(weightModeSetBtn, act ? COL_BLUE : COL_BORDER, 0);
+    lv_obj_set_style_text_color(weightModeSetLbl, act ? COL_WHITE : COL_MUTED, 0);
+  }
+
+  if (unitWeightTa) {
+    String ph = (weightModalMode == 0)
+      ? ("Verbrauchte Menge in " + unitLbl + " eingeben...")
+      : ("Neues Gewicht in " + unitLbl + " eingeben...");
+    lv_textarea_set_placeholder_text(unitWeightTa, ph.c_str());
+  }
+
+  if (weightSaveBtnLbl) {
+    lv_label_set_text(
+      weightSaveBtnLbl,
+      weightModalMode == 0 ? (LV_SYMBOL_OK "  Verbrauch buchen") : (LV_SYMBOL_OK "  Gewicht speichern")
+    );
+  }
+
+  float val = 0.0f;
+  bool hasVal = parseWeightModalInput(val);
+  bool isValid = false;
+  String previewTxt;
+  lv_color_t previewCol = COL_MUTED;
+
+  if (!hasVal) {
+    previewTxt = "Aktuell: " + fmtWeightNum(curRem) + " " + unitLbl +
+      (weightModalMode == 0 ? "  -  Bitte Verbrauchsmenge eingeben" : "  -  Bitte neues Restgewicht eingeben");
+    previewCol = COL_MUTED;
+    isValid = false;
+  } else if (weightModalMode == 0) {
+    if (val <= 0.0f) {
+      previewTxt = LV_SYMBOL_WARNING "  Verbrauch muss größer als 0 " + unitLbl + " sein.";
+      previewCol = COL_RED;
+      isValid = false;
+    } else if (val > curRem + 0.05f) {
+      previewTxt = LV_SYMBOL_WARNING "  Verbrauch (" + fmtWeightNum(val) + " " + unitLbl +
+        ") übersteigt Restgewicht (" + fmtWeightNum(curRem) + " " + unitLbl + ")!";
+      previewCol = COL_RED;
+      isValid = false;
+    } else {
+      float nextRem = curRem - val;
+      if (nextRem < 0.0f) nextRem = 0.0f;
+      previewTxt = "Aktuell: " + fmtWeightNum(curRem) + " " + unitLbl +
+        "  -  " + fmtWeightNum(val) + " " + unitLbl +
+        "  ->  Neues Restgewicht: " + fmtWeightNum(nextRem) + " " + unitLbl;
+      previewCol = COL_GREEN;
+      isValid = true;
+    }
+  } else {
+    if (val < 0.0f) {
+      previewTxt = LV_SYMBOL_WARNING "  Restgewicht darf nicht negativ sein.";
+      previewCol = COL_RED;
+      isValid = false;
+    } else {
+      float delta = curRem - val;
+      if (delta >= 0.0f) {
+        previewTxt = "Aktuell: " + fmtWeightNum(curRem) + " " + unitLbl +
+          "  ->  Neu: " + fmtWeightNum(val) + " " + unitLbl +
+          "  (Berechneter Verbrauch: " + fmtWeightNum(delta) + " " + unitLbl + ")";
+        previewCol = COL_GREEN;
+      } else {
+        previewTxt = "Aktuell: " + fmtWeightNum(curRem) + " " + unitLbl +
+          "  ->  Neu: " + fmtWeightNum(val) + " " + unitLbl +
+          "  (Korrektur: +" + fmtWeightNum(-delta) + " " + unitLbl + ")";
+        previewCol = COL_AMBER;
+      }
+      isValid = true;
+    }
+  }
+
+  if (weightPreviewLbl) {
+    lv_label_set_text(weightPreviewLbl, previewTxt.c_str());
+    lv_obj_set_style_text_color(weightPreviewLbl, previewCol, 0);
+  }
+  if (weightSaveBtn) {
+    if (isValid) {
+      lv_obj_clear_state(weightSaveBtn, LV_STATE_DISABLED);
+      lv_obj_set_style_bg_color(weightSaveBtn, COL_GREEN, 0);
+      lv_obj_set_style_bg_opa(weightSaveBtn, LV_OPA_COVER, 0);
+    } else {
+      lv_obj_add_state(weightSaveBtn, LV_STATE_DISABLED);
+      lv_obj_set_style_bg_color(weightSaveBtn, COL_BORDER, 0);
+      lv_obj_set_style_bg_opa(weightSaveBtn, LV_OPA_70, 0);
+    }
+  }
+}
+
+static void submitWeightActionModal() {
+  float val = 0.0f;
+  if (!parseWeightModalInput(val)) return;
+  float curRem = uiUnitDetail.remainingAmount > 0.0f ? uiUnitDetail.remainingAmount : 0.0f;
+
+  if (weightModalMode == 0) {
+    if (val <= 0.0f || val > curRem + 0.05f) return;
+    String body = "{\"action\":\"consume\",\"delta_amount\":" + String(val, 1) + "}";
+    sendUnitActionJson(uiUnitDetail.unitId, body, "Verbuche Verbrauch...");
+  } else {
+    if (val < 0.0f) return;
+    String body = "{\"action\":\"set_weight\",\"remaining_amount\":" + String(val, 1) + "}";
+    sendUnitActionJson(uiUnitDetail.unitId, body, "Speichere Restgewicht...");
+  }
+}
+
 static void openWeightActionModal() {
   closeUnitModal();
+  weightModalMode = 0; // Standard: Verbrauch
+
   unitModalOverlay = lv_obj_create(scrUnitDetail);
   lv_obj_set_size(unitModalOverlay, SCREEN_W, SCREEN_H);
   lv_obj_set_pos(unitModalOverlay, 0, 0);
@@ -6071,39 +6243,20 @@ static void openWeightActionModal() {
   lv_obj_set_style_border_width(top, 1, 0);
   lv_obj_set_style_border_side(top, LV_BORDER_SIDE_BOTTOM, 0);
   lv_obj_set_style_radius(top, 0, 0);
-  lv_obj_set_style_pad_all(top, 18, 0);
+  lv_obj_set_style_pad_all(top, 16, 0);
   lv_obj_clear_flag(top, LV_OBJ_FLAG_SCROLLABLE);
 
   lv_obj_t *lHead = lv_label_create(top);
-  String h = "Gewicht / Verbrauch (" + uiUnitDetail.unitLabel + ")";
+  String unitLbl = uiUnitDetail.unitLabel.length() > 0 ? uiUnitDetail.unitLabel : "g";
+  String h = "Material buchen (" + unitLbl + ")";
   lv_label_set_text(lHead, h.c_str());
   lv_obj_set_style_text_font(lHead, &fb_font_de_20, 0);
   lv_obj_set_style_text_color(lHead, COL_TEXT, 0);
-  lv_obj_set_pos(lHead, 0, 0);
-
-  // Schnell-Abzug-Buttons (-10, -25, -50, -100)
-  static const int quickVals[] = {10, 25, 50, 100};
-  for (int i = 0; i < 4; i++) {
-    lv_obj_t *bq = lv_btn_create(top);
-    lv_obj_set_size(bq, 118, 42);
-    lv_obj_set_pos(bq, i * 130, 38);
-    lv_obj_set_style_bg_color(bq, COL_BORDER, 0);
-    lv_obj_set_style_radius(bq, 10, 0);
-    lv_obj_t *lq = lv_label_create(bq);
-    String txt = "-" + String(quickVals[i]) + " " + uiUnitDetail.unitLabel;
-    lv_label_set_text(lq, txt.c_str());
-    lv_obj_set_style_text_color(lq, COL_TEXT, 0);
-    lv_obj_center(lq);
-    lv_obj_add_event_cb(bq, [](lv_event_t *e) {
-      int delta = (int)(intptr_t)lv_event_get_user_data(e);
-      String body = "{\"action\":\"consume\",\"delta_amount\":" + String(delta) + "}";
-      sendUnitActionJson(uiUnitDetail.unitId, body, "Verbuche Verbrauch...");
-    }, LV_EVENT_CLICKED, (void *)(intptr_t)quickVals[i]);
-  }
+  lv_obj_set_pos(lHead, 0, 2);
 
   lv_obj_t *btnCan = lv_btn_create(top);
-  lv_obj_set_size(btnCan, 140, 42);
-  lv_obj_align(btnCan, LV_ALIGN_TOP_RIGHT, 0, 38);
+  lv_obj_set_size(btnCan, 140, 36);
+  lv_obj_align(btnCan, LV_ALIGN_TOP_RIGHT, 0, -2);
   lv_obj_set_style_bg_color(btnCan, COL_BORDER, 0);
   lv_obj_set_style_radius(btnCan, 10, 0);
   lv_obj_t *lCan = lv_label_create(btnCan);
@@ -6112,58 +6265,97 @@ static void openWeightActionModal() {
   lv_obj_center(lCan);
   lv_obj_add_event_cb(btnCan, [](lv_event_t *) { closeUnitModal(); }, LV_EVENT_CLICKED, nullptr);
 
-  // Direktes Restgewicht-Feld (von der Waage)
-  lv_obj_t *lSet = lv_label_create(top);
-  lv_label_set_text(lSet, "Oder neues exaktes Restgewicht eintippen:");
-  lv_obj_set_style_text_font(lSet, &fb_font_de_14, 0);
-  lv_obj_set_style_text_color(lSet, COL_MUTED, 0);
-  lv_obj_set_pos(lSet, 0, 96);
+  // 2-Wege-Umschalter (Segmented Control): Verbrauch vs. Neues Rollengewicht
+  weightModeConsumeBtn = lv_btn_create(top);
+  lv_obj_set_size(weightModeConsumeBtn, 376, 46);
+  lv_obj_set_pos(weightModeConsumeBtn, 0, 44);
+  lv_obj_set_style_radius(weightModeConsumeBtn, 10, 0);
+  lv_obj_set_style_border_width(weightModeConsumeBtn, 2, 0);
+  weightModeConsumeLbl = lv_label_create(weightModeConsumeBtn);
+  lv_label_set_text(weightModeConsumeLbl, "Verbrauch");
+  lv_obj_set_style_text_font(weightModeConsumeLbl, &fb_font_de_16, 0);
+  lv_obj_center(weightModeConsumeLbl);
+  lv_obj_add_event_cb(weightModeConsumeBtn, [](lv_event_t *) {
+    if (weightModalMode != 0) {
+      weightModalMode = 0;
+      if (unitWeightTa) lv_textarea_set_text(unitWeightTa, "");
+      refreshWeightModalUi();
+    }
+  }, LV_EVENT_CLICKED, nullptr);
 
+  weightModeSetBtn = lv_btn_create(top);
+  lv_obj_set_size(weightModeSetBtn, 376, 46);
+  lv_obj_set_pos(weightModeSetBtn, 392, 44);
+  lv_obj_set_style_radius(weightModeSetBtn, 10, 0);
+  lv_obj_set_style_border_width(weightModeSetBtn, 2, 0);
+  weightModeSetLbl = lv_label_create(weightModeSetBtn);
+  lv_label_set_text(weightModeSetLbl, "Neues Rollengewicht");
+  lv_obj_set_style_text_font(weightModeSetLbl, &fb_font_de_16, 0);
+  lv_obj_center(weightModeSetLbl);
+  lv_obj_add_event_cb(weightModeSetBtn, [](lv_event_t *) {
+    if (weightModalMode != 1) {
+      weightModalMode = 1;
+      if (unitWeightTa) lv_textarea_set_text(unitWeightTa, "");
+      refreshWeightModalUi();
+    }
+  }, LV_EVENT_CLICKED, nullptr);
+
+  // Großes freies Eingabefeld (auto-fokussiert) + Buchen/Speichern-Button
   unitWeightTa = lv_textarea_create(top);
-  lv_obj_set_size(unitWeightTa, 520, 52);
-  lv_obj_set_pos(unitWeightTa, 0, 120);
+  lv_obj_set_size(unitWeightTa, 516, 54);
+  lv_obj_set_pos(unitWeightTa, 0, 104);
   lv_textarea_set_one_line(unitWeightTa, true);
-  lv_textarea_set_text(unitWeightTa, String((int)roundf(uiUnitDetail.remainingAmount)).c_str());
+  lv_textarea_set_accepted_chars(unitWeightTa, "0123456789.,");
+  lv_textarea_set_max_length(unitWeightTa, 10);
+  lv_textarea_set_text(unitWeightTa, "");
   lv_obj_set_style_text_font(unitWeightTa, &fb_font_de_20, 0);
   lv_obj_set_style_bg_color(unitWeightTa, COL_CARD_DARK, 0);
   lv_obj_set_style_border_color(unitWeightTa, COL_BLUE, 0);
   lv_obj_set_style_border_width(unitWeightTa, 2, 0);
   lv_obj_set_style_text_color(unitWeightTa, COL_TEXT, 0);
   lv_obj_set_style_radius(unitWeightTa, 10, 0);
+  lv_obj_add_event_cb(unitWeightTa, [](lv_event_t *) {
+    refreshWeightModalUi();
+  }, LV_EVENT_VALUE_CHANGED, nullptr);
 
-  lv_obj_t *btnSaveW = lv_btn_create(top);
-  lv_obj_set_size(btnSaveW, 210, 52);
-  lv_obj_align(btnSaveW, LV_ALIGN_TOP_RIGHT, 0, 120);
-  lv_obj_set_style_bg_color(btnSaveW, COL_GREEN, 0);
-  lv_obj_set_style_radius(btnSaveW, 10, 0);
-  lv_obj_t *lSW = lv_label_create(btnSaveW);
-  lv_label_set_text(lSW, LV_SYMBOL_OK "  Speichern");
-  lv_obj_set_style_text_color(lSW, COL_WHITE, 0);
-  lv_obj_center(lSW);
-  lv_obj_add_event_cb(btnSaveW, [](lv_event_t *) {
-    if (!unitWeightTa) return;
-    float val = String(lv_textarea_get_text(unitWeightTa)).toFloat();
-    if (val < 0) val = 0;
-    String body = "{\"action\":\"set_weight\",\"remaining_amount\":" + String(val, 1) + "}";
-    sendUnitActionJson(uiUnitDetail.unitId, body, "Speichere Restgewicht...");
+  weightSaveBtn = lv_btn_create(top);
+  lv_obj_set_size(weightSaveBtn, 236, 54);
+  lv_obj_align(weightSaveBtn, LV_ALIGN_TOP_RIGHT, 0, 104);
+  lv_obj_set_style_bg_color(weightSaveBtn, COL_GREEN, 0);
+  lv_obj_set_style_radius(weightSaveBtn, 10, 0);
+  weightSaveBtnLbl = lv_label_create(weightSaveBtn);
+  lv_label_set_text(weightSaveBtnLbl, LV_SYMBOL_OK "  Verbrauch buchen");
+  lv_obj_set_style_text_font(weightSaveBtnLbl, &fb_font_de_16, 0);
+  lv_obj_set_style_text_color(weightSaveBtnLbl, COL_WHITE, 0);
+  lv_obj_center(weightSaveBtnLbl);
+  lv_obj_add_event_cb(weightSaveBtn, [](lv_event_t *) {
+    submitWeightActionModal();
   }, LV_EVENT_CLICKED, nullptr);
 
+  // Live-Vorschau & Plausibilitätsprüfung direkt unter dem Eingabefeld
+  weightPreviewLbl = lv_label_create(top);
+  lv_label_set_long_mode(weightPreviewLbl, LV_LABEL_LONG_WRAP);
+  lv_obj_set_width(weightPreviewLbl, 768);
+  lv_obj_set_pos(weightPreviewLbl, 2, 170);
+  lv_obj_set_style_text_font(weightPreviewLbl, &fb_font_de_16, 0);
+
+  // Touch-Zifferntastatur direkt verknüpft (automatisch fokussiert)
   unitWeightKb = lv_keyboard_create(unitModalOverlay);
   lv_keyboard_set_mode(unitWeightKb, LV_KEYBOARD_MODE_NUMBER);
   lv_keyboard_set_textarea(unitWeightKb, unitWeightTa);
+  lv_obj_add_state(unitWeightTa, LV_STATE_FOCUSED);
   lv_obj_set_size(unitWeightKb, SCREEN_W, 230);
   lv_obj_align(unitWeightKb, LV_ALIGN_BOTTOM_MID, 0, 0);
   lv_obj_add_event_cb(unitWeightKb, [](lv_event_t *e) {
     lv_event_code_t code = lv_event_get_code(e);
-    if (code == LV_EVENT_READY && unitWeightTa) {
-      float val = String(lv_textarea_get_text(unitWeightTa)).toFloat();
-      if (val < 0) val = 0;
-      String body = "{\"action\":\"set_weight\",\"remaining_amount\":" + String(val, 1) + "}";
-      sendUnitActionJson(uiUnitDetail.unitId, body, "Speichere Restgewicht...");
+    if (code == LV_EVENT_READY) {
+      submitWeightActionModal();
     } else if (code == LV_EVENT_CANCEL) {
       closeUnitModal();
     }
   }, LV_EVENT_ALL, nullptr);
+
+  refreshWeightModalUi();
 }
 
 static void openStatusActionModal() {
