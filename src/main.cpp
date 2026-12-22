@@ -420,6 +420,8 @@ enum ActiveScreenId : uint8_t {
   SCR_UNIT_DETAIL,
   SCR_ORDERS,
   SCR_ORDER_DETAIL,
+  SCR_TIMELINE,
+  SCR_PRODUCTION_LIST,
   SCR_NFC_ASSIGN,
   SCR_NFC,
   SCR_SETTINGS
@@ -447,6 +449,9 @@ enum NetJobType : uint8_t {
   NET_JOB_FETCH_ORDERS,
   NET_JOB_FETCH_ORDER_DETAIL,
   NET_JOB_FETCH_ORDER_THUMBNAIL,
+  NET_JOB_FETCH_PRODUCTION,
+  NET_JOB_DISPLAY_START_JOB,
+  NET_JOB_DISPLAY_SETUP_JOB,
   NET_JOB_NFC_LOOKUP,
   NET_JOB_UNIT_ACTION,
   NET_JOB_OTA_CHECK,
@@ -458,6 +463,78 @@ enum StatusTone : uint8_t {
   TONE_GREEN,
   TONE_AMBER,
   TONE_RED
+};
+
+struct DisplayRestBlock {
+  int64_t startMs = 0;
+  int64_t endMs = 0;
+};
+
+struct DisplayDeviceRow {
+  int id = 0;
+  String name = "";
+  String category = "";
+  String status = "offline";
+  String statusLabel = "Offline";
+  String activeJobId = "";
+  bool hasCamera = false;
+  bool capLeveling = false;
+  bool capFlowCal = false;
+  bool capTimelapse = false;
+};
+
+struct DisplayJobRow {
+  String id = "";
+  int orderId = 0;
+  String fileId = "";
+  String orderNumber = "";
+  String title = "";
+  int deviceId = 0;
+  String deviceName = "";
+  bool isExternal = false;
+  int64_t startMs = 0;
+  int64_t endMs = 0;
+  String etaLabel = "";
+  int progressPercent = 0;
+  String visualState = "planned";
+  bool autoShifted = false;
+  int shiftedByMinutes = 0;
+  bool isStartDelayed = false;
+  int startDelayMinutes = 0;
+  int setupMinutes = 0;
+  int durationMinutes = 0;
+  float weightGrams = 0.0f;
+  std::vector<String> warnings;
+  String availableAction = "none";
+  String filterBucket = "ready";
+  bool hasCamera = false;
+  bool capLeveling = false;
+  bool capFlowCal = false;
+  bool capTimelapse = false;
+};
+
+struct DisplayAlertRow {
+  String jobId = "";
+  String orderNumber = "";
+  String deviceName = "";
+  String severity = "warning";
+  String type = "";
+  String message = "";
+};
+
+struct DisplayProductionState {
+  bool valid = false;
+  int64_t serverTimeMs = 0;
+  int64_t windowStartMs = 0;
+  int64_t windowEndMs = 0;
+  std::vector<DisplayRestBlock> restBlocks;
+  std::vector<DisplayDeviceRow> devices;
+  std::vector<DisplayJobRow> timelineJobs;
+  std::vector<DisplayJobRow> productionList;
+  std::vector<DisplayAlertRow> alerts;
+  uint32_t updatedMs = 0;
+  String error = "";
+  bool hasActiveJob = false;
 };
 
 struct NetSharedState {
@@ -476,6 +553,10 @@ struct NetSharedState {
   bool ordersReady = false;
   bool orderDetailReady = false;
   bool orderThumbReady = false;
+  bool displayProdReady = false;
+  bool displayActionReady = false;
+  bool displayActionOk = false;
+  String displayActionMsg = "";
   bool nfcLookupReady = false;
   bool unitActionReady = false;
 
@@ -549,6 +630,9 @@ struct NetSharedState {
   String orderDetailError = "";
   TerminalOrderDetail orderDetail;
 
+  // Thin-Client Fertigungs-Timeline & Fertigungsliste
+  DisplayProductionState displayProd;
+
   bool nfcLookupFound = false;
   String nfcLookupUid = "";
   String nfcLookupError = "";
@@ -621,6 +705,8 @@ static lv_obj_t *scrMaterialUnits = nullptr;
 static lv_obj_t *scrUnitDetail = nullptr;
 static lv_obj_t *scrOrders = nullptr;
 static lv_obj_t *scrOrderDetail = nullptr;
+static lv_obj_t *scrTimeline = nullptr;
+static lv_obj_t *scrProdList = nullptr;
 static lv_obj_t *scrNfcAssign = nullptr;
 static lv_obj_t *scrNfc = nullptr;
 static lv_obj_t *scrSettings = nullptr;
@@ -638,6 +724,8 @@ static lv_obj_t *lblBackendBadge = nullptr;
 static lv_obj_t *lblTileDevicesSub = nullptr;
 static lv_obj_t *lblTileMaterialSub = nullptr;
 static lv_obj_t *lblTileOrdersSub = nullptr;
+static lv_obj_t *lblTileTimelineSub = nullptr;
+static lv_obj_t *dotTileTimelineAlert = nullptr;
 static lv_obj_t *lblTileNfcSub = nullptr;
 static lv_obj_t *lblHomeFooter = nullptr;
 
@@ -994,6 +1082,17 @@ void openMaterialUnitsScreen(int materialId, const String &initialTitle);
 void openUnitDetailScreen(int unitId, const String &initialTitle, ActiveScreenId backTarget);
 void openOrdersScreen();
 void openOrderDetailScreen(int orderId, const String &initialTitle);
+void openTimelineScreen();
+void openProdListScreen();
+static void buildTimelineScreen();
+static void buildProdListScreen();
+static void renderTimelineUI(bool forceScrollNow = false);
+static void renderProdListUI();
+static void updateDisplayAlertBadges();
+static void openDisplayJobModal(const DisplayJobRow &job);
+static void closeDisplayJobModal();
+static void workerFetchDisplayProduction(const TerminalConfig &c);
+static void workerDisplayJobAction(const TerminalConfig &c, bool isStart, const String &payload);
 void openNfcAssignScreen();
 void openNfcScreen();
 void openHomeScreen();
@@ -3157,6 +3256,15 @@ static void netWorkerTask(void *pvParameters) {
       case NET_JOB_FETCH_ORDER_THUMBNAIL:
         workerFetchOrderThumbnail(c, devId);
         break;
+      case NET_JOB_FETCH_PRODUCTION:
+        workerFetchDisplayProduction(c);
+        break;
+      case NET_JOB_DISPLAY_START_JOB:
+        workerDisplayJobAction(c, true, pCode);
+        break;
+      case NET_JOB_DISPLAY_SETUP_JOB:
+        workerDisplayJobAction(c, false, pCode);
+        break;
       case NET_JOB_NFC_LOOKUP:
         workerNfcLookup(c, pCode);
         break;
@@ -3819,16 +3927,23 @@ void buildHomeScreen() {
     &lblTileOrdersSub
   );
 
-  // Reihe 2, Spalte 1: TimeLine (Platzhalter)
-  createAppTile(
+  // Reihe 2, Spalte 1: Timeline & Fertigung (Thin Client)
+  lv_obj_t *tileTl = createAppTile(
     scrHome, startX, startY + tileH + gapY, tileW, tileH,
-    LV_SYMBOL_LOOP, COL_AMBER,
-    "TimeLine", "Noch nicht umgesetzt",
-    [](lv_event_t *) {
-      showNfcToast(LV_SYMBOL_LOOP "  TimeLine – Noch nicht umgesetzt", COL_AMBER, 2600);
-    },
-    nullptr, true
+    LV_SYMBOL_LOOP, COL_BLUE,
+    "Timeline", "Fertigungsplan & Liste",
+    [](lv_event_t *) { openTimelineScreen(); },
+    &lblTileTimelineSub
   );
+  dotTileTimelineAlert = lv_obj_create(tileTl);
+  lv_obj_set_size(dotTileTimelineAlert, 16, 16);
+  lv_obj_align(dotTileTimelineAlert, LV_ALIGN_TOP_RIGHT, -10, 10);
+  lv_obj_set_style_bg_color(dotTileTimelineAlert, lv_color_hex(0xDC2626), 0);
+  lv_obj_set_style_border_color(dotTileTimelineAlert, COL_CARD, 0);
+  lv_obj_set_style_border_width(dotTileTimelineAlert, 2, 0);
+  lv_obj_set_style_radius(dotTileTimelineAlert, LV_RADIUS_CIRCLE, 0);
+  lv_obj_clear_flag(dotTileTimelineAlert, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(dotTileTimelineAlert, LV_OBJ_FLAG_HIDDEN);
 
   // Reihe 2, Spalte 2: NFC-Reader
   createAppTile(
@@ -9364,6 +9479,1313 @@ static void initDimmerOverlay() {
   g_rotate180 = cfg.rotate180;
 }
 
+// ============================================================
+// THIN-CLIENT: FERTIGUNGS-TIMELINE & FERTIGUNGSLISTE (800x480)
+// Alle Zeiten, Puffer, Ruhezeiten, Kaskaden & Aktionen kommen
+// vollständig vorberechnet aus `GET /api/display/production`.
+// ============================================================
+
+static const lv_coord_t TL_DEV_COL_W   = 148;
+static const lv_coord_t TL_ROW_H       = 54;
+static const lv_coord_t TL_HEADER_H    = 28;
+static const lv_coord_t TL_BAR_H       = 42;
+static const lv_coord_t TL_PX_PER_HOUR = 42;
+static const lv_coord_t TL_TOPBAR_H    = 50;
+static const lv_coord_t TL_ALERT_H     = 32;
+
+// Persistente Referenzen für beide Screens + geteiltes Touch-Detail-Modal
+static lv_obj_t *contTlDevices       = nullptr;
+static lv_obj_t *contTlTimeHeader    = nullptr;
+static lv_obj_t *contTlTimeInner     = nullptr;
+static lv_obj_t *contTlGrid          = nullptr;
+static lv_obj_t *contTlGridInner     = nullptr;
+static lv_obj_t *tlAlertBanner       = nullptr;
+static lv_obj_t *tlAlertLabel        = nullptr;
+static lv_obj_t *tlStatusPill        = nullptr;
+static lv_obj_t *tlStatusLbl         = nullptr;
+static lv_obj_t *tlNavAlertDot       = nullptr;
+static lv_obj_t *tlNavProdAlertDot   = nullptr;
+
+static lv_obj_t *contProdList        = nullptr;
+static lv_obj_t *prodAlertBanner     = nullptr;
+static lv_obj_t *prodAlertLabel      = nullptr;
+static lv_obj_t *prodStatusPill      = nullptr;
+static lv_obj_t *prodStatusLbl       = nullptr;
+static lv_obj_t *prodNavAlertDot     = nullptr;
+static lv_obj_t *prodNavTlAlertDot   = nullptr;
+static lv_obj_t *prodFilterBtns[4]   = {nullptr, nullptr, nullptr, nullptr};
+static lv_obj_t *prodFilterLbls[4]   = {nullptr, nullptr, nullptr, nullptr};
+
+static lv_obj_t *displayJobModalOverlay = nullptr;
+static lv_obj_t *displayCbLeveling      = nullptr;
+static lv_obj_t *displayCbFlowCal       = nullptr;
+static lv_obj_t *displayCbTimelapse     = nullptr;
+static lv_obj_t *displayModalActionBtn  = nullptr;
+static lv_obj_t *displayModalActionLbl  = nullptr;
+static DisplayJobRow g_activeModalJob;
+static bool g_displayModalBusy          = false;
+
+static uint8_t g_prodFilterIdx          = 0; // 0=Alle, 1=Aktiv, 2=Bereit, 3=Verzögert
+static String g_dismissedAlertJobId     = "";
+static bool g_tlScrollSyncing           = false;
+static bool g_tlInitialScrollDone       = false;
+
+static lv_color_t displayVisualColor(const String &state) {
+  if (state == "active")  return lv_color_hex(0x16A34A); // Grün
+  if (state == "delayed" || state == "blocker") return lv_color_hex(0xDC2626); // Rot
+  if (state == "shifted") return lv_color_hex(0xD97706); // Amber
+  if (state == "external") return lv_color_hex(0x64748B); // Grau
+  return lv_color_hex(0x2563EB); // Blau (planned/ready)
+}
+
+static lv_color_t displayDeviceDotColor(const String &status) {
+  if (status == "online_idle" || status == "printing") return lv_color_hex(0x16A34A);
+  if (status == "setup_required") return lv_color_hex(0xD97706);
+  if (status == "error") return lv_color_hex(0xDC2626);
+  return lv_color_hex(0x64748B);
+}
+
+static String displayFmtDurMin(int mins) {
+  if (mins <= 0) return "-";
+  int h = mins / 60;
+  int m = mins % 60;
+  if (h > 0) return String(h) + "h " + String(m) + "m";
+  return String(m) + "m";
+}
+
+static void parseDisplayJobObj(JsonObject obj, DisplayJobRow &j) {
+  j.id                = String(obj["id"] | "");
+  j.orderId           = obj["orderId"] | 0;
+  j.fileId            = String(obj["fileId"] | "");
+  j.orderNumber       = toLvglText(obj["orderNumber"] | "");
+  j.title             = toLvglText(obj["title"] | "Platte");
+  j.deviceId          = obj["deviceId"] | 0;
+  j.deviceName        = toLvglText(obj["deviceName"] | "");
+  j.isExternal        = obj["isExternal"] | false;
+  j.startMs           = obj["startMs"] | (int64_t)0;
+  j.endMs             = obj["endMs"] | (int64_t)0;
+  j.etaLabel          = toLvglText(obj["etaLabel"] | "");
+  j.progressPercent   = obj["progressPercent"] | 0;
+  j.visualState       = String(obj["visualState"] | "planned");
+  j.autoShifted       = obj["autoShifted"] | false;
+  j.shiftedByMinutes  = obj["shiftedByMinutes"] | 0;
+  j.isStartDelayed    = obj["isStartDelayed"] | false;
+  j.startDelayMinutes = obj["startDelayMinutes"] | 0;
+  j.setupMinutes      = obj["setupMinutes"] | 0;
+  j.durationMinutes   = obj["durationMinutes"] | 0;
+  j.weightGrams       = obj["weightGrams"] | 0.0f;
+  j.availableAction   = String(obj["availableAction"] | "none");
+  j.filterBucket      = String(obj["filterBucket"] | "ready");
+  j.hasCamera         = obj["hasCamera"] | false;
+  JsonObject caps     = obj["startCapabilities"].as<JsonObject>();
+  if (!caps.isNull()) {
+    j.capLeveling  = caps["leveling"] | false;
+    j.capFlowCal   = caps["flowCalibration"] | false;
+    j.capTimelapse = caps["timelapse"] | false;
+  }
+  j.warnings.clear();
+  JsonArray wArr = obj["warnings"].as<JsonArray>();
+  for (JsonVariant wv : wArr) {
+    String ws = toLvglText(wv.as<const char *>() ? wv.as<const char *>() : "");
+    if (ws.length() > 0) j.warnings.push_back(ws);
+  }
+}
+
+static void parseDisplayProductionDoc(JsonObject root, DisplayProductionState &out) {
+  out.valid         = true;
+  out.serverTimeMs  = root["serverTimeMs"] | (int64_t)0;
+  out.windowStartMs = root["windowStartMs"] | (int64_t)0;
+  out.windowEndMs   = root["windowEndMs"] | (int64_t)0;
+  out.error         = "";
+  out.updatedMs     = millis();
+  out.hasActiveJob  = false;
+
+  out.restBlocks.clear();
+  for (JsonObject rb : root["restBlocks"].as<JsonArray>()) {
+    DisplayRestBlock b;
+    b.startMs = rb["startMs"] | (int64_t)0;
+    b.endMs   = rb["endMs"] | (int64_t)0;
+    if (b.endMs > b.startMs) out.restBlocks.push_back(b);
+  }
+
+  out.devices.clear();
+  for (JsonObject dObj : root["devices"].as<JsonArray>()) {
+    DisplayDeviceRow d;
+    d.id          = dObj["id"] | 0;
+    d.name        = toLvglText(dObj["name"] | "Gerät");
+    d.category    = toLvglText(dObj["category"] | "");
+    d.status      = String(dObj["status"] | "offline");
+    d.statusLabel = toLvglText(dObj["statusLabel"] | "Offline");
+    d.activeJobId = String(dObj["activeJobId"] | "");
+    d.hasCamera   = dObj["hasCamera"] | false;
+    JsonObject caps = dObj["startCapabilities"].as<JsonObject>();
+    if (!caps.isNull()) {
+      d.capLeveling  = caps["leveling"] | false;
+      d.capFlowCal   = caps["flowCalibration"] | false;
+      d.capTimelapse = caps["timelapse"] | false;
+    }
+    if (d.status == "printing") out.hasActiveJob = true;
+    out.devices.push_back(d);
+  }
+
+  out.timelineJobs.clear();
+  for (JsonObject jObj : root["timelineJobs"].as<JsonArray>()) {
+    DisplayJobRow j;
+    parseDisplayJobObj(jObj, j);
+    if (j.visualState == "active") out.hasActiveJob = true;
+    out.timelineJobs.push_back(j);
+  }
+
+  out.productionList.clear();
+  for (JsonObject jObj : root["productionList"].as<JsonArray>()) {
+    DisplayJobRow j;
+    parseDisplayJobObj(jObj, j);
+    if (j.visualState == "active") out.hasActiveJob = true;
+    out.productionList.push_back(j);
+  }
+
+  out.alerts.clear();
+  for (JsonObject aObj : root["alerts"].as<JsonArray>()) {
+    DisplayAlertRow a;
+    a.jobId       = String(aObj["jobId"] | "");
+    a.orderNumber = toLvglText(aObj["orderNumber"] | "");
+    a.deviceName  = toLvglText(aObj["deviceName"] | "");
+    a.severity    = String(aObj["severity"] | "warning");
+    a.type        = String(aObj["type"] | "");
+    a.message     = toLvglText(aObj["message"] | "");
+    out.alerts.push_back(a);
+  }
+}
+
+static void workerFetchDisplayProduction(const TerminalConfig &c) {
+  auto fail = [&](const String &errMsg) {
+    if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+      netState.displayProd.error = errMsg;
+      netState.lastBackendOk = false;
+      netState.displayProdReady = true;
+      netState.dirty = true;
+      xSemaphoreGive(netState.mtx);
+    }
+  };
+  if (c.fbToken.length() == 0) { fail("Nicht gekoppelt"); return; }
+  if (!workerConnectWifi(c, false, false)) { fail("Offline (WLAN)"); return; }
+
+  int code = -1;
+  String body;
+  if (!workerHttpRequest(c, false, buildForgeBaseUrl(c) + "/api/display/production", c.fbToken, "", code, body, 12000)) {
+    fail("Offline");
+    return;
+  }
+  if (code != 200) {
+    fail(code < 0 ? "Offline" : ("HTTP " + String(code)));
+    return;
+  }
+
+  JsonDocument doc;
+  if (deserializeJson(doc, body) != DeserializationError::Ok) {
+    fail("JSON-Fehler");
+    return;
+  }
+
+  DisplayProductionState nextState;
+  parseDisplayProductionDoc(doc.as<JsonObject>(), nextState);
+  if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+    netState.displayProd = nextState;
+    netState.lastBackendOk = true;
+    netState.displayProdReady = true;
+    netState.dirty = true;
+    xSemaphoreGive(netState.mtx);
+  }
+}
+
+// payload format for start: "<jobId>|<0/1>|<0/1>|<0/1>" (leveling, flowCal, timelapse)
+static void workerDisplayJobAction(const TerminalConfig &c, bool isStart, const String &payload) {
+  auto finish = [&](bool ok, const String &msg, const DisplayProductionState *optProd) {
+    if (xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+      netState.displayActionOk = ok;
+      netState.displayActionMsg = msg;
+      netState.displayActionReady = true;
+      if (optProd && optProd->valid) {
+        netState.displayProd = *optProd;
+        netState.displayProdReady = true;
+      }
+      netState.dirty = true;
+      xSemaphoreGive(netState.mtx);
+    }
+  };
+
+  if (c.fbToken.length() == 0) { finish(false, "Terminal nicht gekoppelt.", nullptr); return; }
+  if (!workerConnectWifi(c, false, false)) { finish(false, "Kein WLAN.", nullptr); return; }
+
+  String jobId = payload;
+  bool lev = false, flow = false, tl = false;
+  if (isStart) {
+    int p1 = payload.indexOf('|');
+    if (p1 > 0) {
+      jobId = payload.substring(0, p1);
+      String flags = payload.substring(p1 + 1);
+      if (flags.length() >= 5) {
+        lev  = (flags.charAt(0) == '1');
+        flow = (flags.charAt(2) == '1');
+        tl   = (flags.charAt(4) == '1');
+      }
+    }
+  }
+
+  String url = buildForgeBaseUrl(c) + "/api/display/jobs/" + jobId + (isStart ? "/start" : "/setup");
+  String reqBody = "";
+  if (isStart) {
+    JsonDocument reqDoc;
+    reqDoc["leveling_before_print"] = lev;
+    reqDoc["flow_calibration"] = flow;
+    reqDoc["timelapse"] = tl;
+    serializeJson(reqDoc, reqBody);
+  }
+
+  int code = -1;
+  String body;
+  if (!workerHttpRequest(c, true, url, c.fbToken, reqBody, code, body, isStart ? 60000 : 10000)) {
+    finish(false, "Verbindung fehlgeschlagen.", nullptr);
+    return;
+  }
+
+  JsonDocument respDoc;
+  bool jsonOk = (deserializeJson(respDoc, body) == DeserializationError::Ok);
+  if (code != 200) {
+    String fallbackMsg = "HTTP " + String(code);
+    String errMsg = fallbackMsg;
+    if (jsonOk) {
+      const char *det = respDoc["detail"].as<const char *>();
+      const char *msg = respDoc["message"].as<const char *>();
+      if (det && det[0] != '\0') errMsg = String(det);
+      else if (msg && msg[0] != '\0') errMsg = String(msg);
+    }
+    finish(false, toLvglText(errMsg), nullptr);
+    return;
+  }
+
+  String okMsg = jsonOk ? String(respDoc["message"] | (isStart ? "Druck gestartet." : "Bitte rüsten.")) : "OK";
+  DisplayProductionState updatedProd;
+  bool hasProd = false;
+  if (jsonOk && respDoc["production"].is<JsonObject>()) {
+    parseDisplayProductionDoc(respDoc["production"].as<JsonObject>(), updatedProd);
+    hasProd = true;
+  }
+  finish(true, toLvglText(okMsg), hasProd ? &updatedProd : nullptr);
+}
+
+static bool copyDisplayProductionSnapshot(DisplayProductionState &out) {
+  if (!netState.mtx || xSemaphoreTake(netState.mtx, pdMS_TO_TICKS(60)) != pdTRUE) return false;
+  out = netState.displayProd;
+  xSemaphoreGive(netState.mtx);
+  return true;
+}
+
+static bool findDisplayJobById(const DisplayProductionState &st, const String &jobId, DisplayJobRow &out) {
+  for (const auto &j : st.timelineJobs) {
+    if (j.id == jobId) { out = j; return true; }
+  }
+  for (const auto &j : st.productionList) {
+    if (j.id == jobId) { out = j; return true; }
+  }
+  return false;
+}
+
+static void closeDisplayJobModal() {
+  g_displayModalBusy = false;
+  displayCbLeveling = nullptr;
+  displayCbFlowCal = nullptr;
+  displayCbTimelapse = nullptr;
+  displayModalActionBtn = nullptr;
+  displayModalActionLbl = nullptr;
+  if (displayJobModalOverlay) {
+    lv_obj_del(displayJobModalOverlay);
+    displayJobModalOverlay = nullptr;
+  }
+}
+
+static void openDisplayJobModal(const DisplayJobRow &job) {
+  closeDisplayJobModal();
+  g_activeModalJob = job;
+  g_displayModalBusy = false;
+
+  lv_obj_t *scr = lv_scr_act();
+  if (!scr) return;
+
+  displayJobModalOverlay = lv_obj_create(scr);
+  lv_obj_set_size(displayJobModalOverlay, SCREEN_W, SCREEN_H);
+  lv_obj_align(displayJobModalOverlay, LV_ALIGN_CENTER, 0, 0);
+  lv_obj_set_style_bg_color(displayJobModalOverlay, lv_color_hex(0x020617), 0);
+  lv_obj_set_style_bg_opa(displayJobModalOverlay, LV_OPA_70, 0);
+  lv_obj_set_style_border_width(displayJobModalOverlay, 0, 0);
+  lv_obj_set_style_radius(displayJobModalOverlay, 0, 0);
+  lv_obj_clear_flag(displayJobModalOverlay, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *card = lv_obj_create(displayJobModalOverlay);
+  lv_obj_set_size(card, 620, LV_SIZE_CONTENT);
+  lv_obj_set_style_max_height(card, SCREEN_H - 28, 0);
+  lv_obj_align(card, LV_ALIGN_CENTER, 0, 0);
+  lv_obj_set_style_bg_color(card, COL_CARD, 0);
+  lv_obj_set_style_border_color(card, displayVisualColor(job.visualState), 0);
+  lv_obj_set_style_border_width(card, 2, 0);
+  lv_obj_set_style_radius(card, 16, 0);
+  lv_obj_set_style_pad_all(card, 18, 0);
+  lv_obj_set_style_pad_row(card, 10, 0);
+  lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_scroll_dir(card, LV_DIR_VER);
+
+  // Kopfzeile
+  lv_obj_t *lblHead = lv_label_create(card);
+  String headTxt = job.orderNumber + "  ·  " + job.title;
+  lv_label_set_text(lblHead, headTxt.c_str());
+  lv_label_set_long_mode(lblHead, LV_LABEL_LONG_DOT);
+  lv_obj_set_width(lblHead, 580);
+  lv_obj_set_style_text_font(lblHead, &fb_font_de_20, 0);
+  lv_obj_set_style_text_color(lblHead, COL_TEXT, 0);
+
+  // Meta-Zeile
+  lv_obj_t *lblMeta = lv_label_create(card);
+  String metaTxt = job.deviceName + "  ·  " + job.etaLabel +
+                   "  ·  " + displayFmtDurMin(job.durationMinutes);
+  if (job.setupMinutes > 0) metaTxt += "  ·  Rüst: " + String(job.setupMinutes) + "m";
+  if (job.weightGrams > 0.1f) metaTxt += "  ·  " + String(job.weightGrams, 1) + " g";
+  lv_label_set_text(lblMeta, metaTxt.c_str());
+  lv_obj_set_width(lblMeta, 580);
+  lv_obj_set_style_text_font(lblMeta, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lblMeta, COL_MUTED, 0);
+
+  if (job.visualState == "active" && job.progressPercent >= 0) {
+    lv_obj_t *bar = lv_bar_create(card);
+    lv_obj_set_size(bar, 580, 12);
+    lv_bar_set_range(bar, 0, 100);
+    lv_bar_set_value(bar, job.progressPercent, LV_ANIM_OFF);
+    lv_obj_set_style_bg_color(bar, COL_BORDER, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(bar, lv_color_hex(0x16A34A), LV_PART_INDICATOR);
+    lv_obj_set_style_radius(bar, 6, LV_PART_MAIN);
+    lv_obj_set_style_radius(bar, 6, LV_PART_INDICATOR);
+  }
+
+  // Warnungen (kurz, ohne Dopplungen)
+  if (!job.warnings.empty()) {
+    lv_obj_t *warnBox = lv_obj_create(card);
+    lv_obj_set_size(warnBox, 580, LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_color(warnBox, job.isStartDelayed ? lv_color_hex(0xDC2626) : lv_color_hex(0xD97706), 0);
+    lv_obj_set_style_bg_opa(warnBox, LV_OPA_20, 0);
+    lv_obj_set_style_border_color(warnBox, job.isStartDelayed ? lv_color_hex(0xDC2626) : lv_color_hex(0xD97706), 0);
+    lv_obj_set_style_border_width(warnBox, 1, 0);
+    lv_obj_set_style_radius(warnBox, 10, 0);
+    lv_obj_set_style_pad_all(warnBox, 10, 0);
+    lv_obj_clear_flag(warnBox, LV_OBJ_FLAG_SCROLLABLE);
+    String wJoined = "";
+    for (size_t i = 0; i < job.warnings.size(); i++) {
+      if (i > 0) wJoined += "\n";
+      wJoined += LV_SYMBOL_WARNING "  " + job.warnings[i];
+    }
+    lv_obj_t *lw = lv_label_create(warnBox);
+    lv_label_set_text(lw, wJoined.c_str());
+    lv_obj_set_width(lw, 556);
+    lv_obj_set_style_text_font(lw, &fb_font_de_14, 0);
+    lv_obj_set_style_text_color(lw, job.isStartDelayed ? COL_RED : COL_AMBER, 0);
+  }
+
+  // Start-Optionen (alle standardmäßig AUS, streng nach startCapabilities)
+  if (job.availableAction == "start") {
+    lv_obj_t *optsLbl = lv_label_create(card);
+    lv_label_set_text(optsLbl, "Start-Optionen (optional, Standard: Aus):");
+    lv_obj_set_style_text_font(optsLbl, &fb_font_de_12, 0);
+    lv_obj_set_style_text_color(optsLbl, COL_MUTED, 0);
+
+    if (job.capLeveling) {
+      displayCbLeveling = lv_checkbox_create(card);
+      lv_checkbox_set_text(displayCbLeveling, "  Bett-Leveling vor dem Druck");
+      lv_obj_set_style_text_font(displayCbLeveling, &fb_font_de_14, 0);
+      lv_obj_set_style_text_color(displayCbLeveling, COL_TEXT, 0);
+    }
+    if (job.capFlowCal) {
+      displayCbFlowCal = lv_checkbox_create(card);
+      lv_checkbox_set_text(displayCbFlowCal, "  Flow-Kalibrierung");
+      lv_obj_set_style_text_font(displayCbFlowCal, &fb_font_de_14, 0);
+      lv_obj_set_style_text_color(displayCbFlowCal, COL_TEXT, 0);
+    }
+    if (job.capTimelapse) {
+      displayCbTimelapse = lv_checkbox_create(card);
+      lv_checkbox_set_text(displayCbTimelapse, "  Timelapse aufnehmen");
+      lv_obj_set_style_text_font(displayCbTimelapse, &fb_font_de_14, 0);
+      lv_obj_set_style_text_color(displayCbTimelapse, COL_TEXT, 0);
+    } else if (job.hasCamera) {
+      lv_obj_t *cbDis = lv_checkbox_create(card);
+      lv_checkbox_set_text(cbDis, "  Timelapse (über LAN-API nicht steuerbar)");
+      lv_obj_add_state(cbDis, LV_STATE_DISABLED);
+      lv_obj_set_style_text_font(cbDis, &fb_font_de_12, 0);
+      lv_obj_set_style_text_color(cbDis, COL_MUTED, 0);
+    }
+  }
+
+  // Footer-Buttons (Touch-freundlich >= 48px)
+  lv_obj_t *btnRow = lv_obj_create(card);
+  lv_obj_set_size(btnRow, 580, 52);
+  lv_obj_set_style_bg_opa(btnRow, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(btnRow, 0, 0);
+  lv_obj_set_style_pad_all(btnRow, 0, 0);
+  lv_obj_set_style_pad_column(btnRow, 12, 0);
+  lv_obj_set_flex_flow(btnRow, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(btnRow, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_clear_flag(btnRow, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *btnClose = lv_btn_create(btnRow);
+  lv_obj_set_size(btnClose, 160, 48);
+  lv_obj_set_style_bg_color(btnClose, COL_CARD_DARK, 0);
+  lv_obj_set_style_border_color(btnClose, COL_BORDER, 0);
+  lv_obj_set_style_border_width(btnClose, 1, 0);
+  lv_obj_set_style_radius(btnClose, 12, 0);
+  lv_obj_t *lClose = lv_label_create(btnClose);
+  lv_label_set_text(lClose, "Schließen");
+  lv_obj_set_style_text_font(lClose, &fb_font_de_16, 0);
+  lv_obj_set_style_text_color(lClose, COL_TEXT, 0);
+  lv_obj_center(lClose);
+  lv_obj_add_event_cb(btnClose, [](lv_event_t *) {
+    if (!g_displayModalBusy) closeDisplayJobModal();
+  }, LV_EVENT_CLICKED, nullptr);
+
+  if (job.availableAction == "start" || job.availableAction == "setup") {
+    bool isStart = (job.availableAction == "start");
+    displayModalActionBtn = lv_btn_create(btnRow);
+    lv_obj_set_size(displayModalActionBtn, isStart ? 240 : 180, 48);
+    lv_obj_set_style_bg_color(displayModalActionBtn, isStart ? COL_BLUE : lv_color_hex(0xD97706), 0);
+    lv_obj_set_style_radius(displayModalActionBtn, 12, 0);
+    displayModalActionLbl = lv_label_create(displayModalActionBtn);
+    lv_label_set_text(displayModalActionLbl, isStart ? LV_SYMBOL_PLAY "  Druck jetzt starten" : LV_SYMBOL_SETTINGS "  Rüsten");
+    lv_obj_set_style_text_font(displayModalActionLbl, &fb_font_de_16, 0);
+    lv_obj_set_style_text_color(displayModalActionLbl, COL_WHITE, 0);
+    lv_obj_center(displayModalActionLbl);
+    lv_obj_add_event_cb(displayModalActionBtn, [](lv_event_t *) {
+      if (g_displayModalBusy) return;
+      g_displayModalBusy = true;
+      if (displayModalActionBtn) lv_obj_add_state(displayModalActionBtn, LV_STATE_DISABLED);
+      if (displayModalActionLbl) lv_label_set_text(displayModalActionLbl, "Sende...");
+      if (g_activeModalJob.availableAction == "start") {
+        bool lev  = displayCbLeveling  && lv_obj_has_state(displayCbLeveling, LV_STATE_CHECKED);
+        bool flow = displayCbFlowCal   && lv_obj_has_state(displayCbFlowCal, LV_STATE_CHECKED);
+        bool tl   = displayCbTimelapse && lv_obj_has_state(displayCbTimelapse, LV_STATE_CHECKED);
+        String payload = g_activeModalJob.id + "|" + (lev ? "1" : "0") + "|" + (flow ? "1" : "0") + "|" + (tl ? "1" : "0");
+        enqueueNetJob(NET_JOB_DISPLAY_START_JOB, false, payload);
+      } else {
+        enqueueNetJob(NET_JOB_DISPLAY_SETUP_JOB, false, g_activeModalJob.id);
+      }
+    }, LV_EVENT_CLICKED, nullptr);
+  }
+}
+
+static void updateAlertBannerForScreen(lv_obj_t *banner, lv_obj_t *lbl, const DisplayProductionState &st) {
+  if (!banner || !lbl) return;
+  const DisplayAlertRow *activeAlert = nullptr;
+  for (const auto &a : st.alerts) {
+    if (a.severity == "critical" && a.jobId != g_dismissedAlertJobId) { activeAlert = &a; break; }
+  }
+  if (!activeAlert) {
+    for (const auto &a : st.alerts) {
+      if (a.jobId != g_dismissedAlertJobId) { activeAlert = &a; break; }
+    }
+  }
+  if (!activeAlert) {
+    lv_obj_add_flag(banner, LV_OBJ_FLAG_HIDDEN);
+    return;
+  }
+  bool isCrit = (activeAlert->severity == "critical");
+  lv_obj_set_style_bg_color(banner, isCrit ? lv_color_hex(0xDC2626) : lv_color_hex(0xD97706), 0);
+  String txt = String(LV_SYMBOL_WARNING "  ") + activeAlert->orderNumber + ": " + activeAlert->message;
+  lv_label_set_text(lbl, txt.c_str());
+  lv_obj_clear_flag(banner, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void updateDisplayAlertBadges() {
+  DisplayProductionState st;
+  copyDisplayProductionSnapshot(st);
+  bool hasAlert = !st.alerts.empty();
+  auto setDot = [&](lv_obj_t *d) {
+    if (!d) return;
+    if (hasAlert) lv_obj_clear_flag(d, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(d, LV_OBJ_FLAG_HIDDEN);
+  };
+  setDot(dotTileTimelineAlert);
+  setDot(tlNavAlertDot);
+  setDot(tlNavProdAlertDot);
+  setDot(prodNavAlertDot);
+  setDot(prodNavTlAlertDot);
+  if (lblTileTimelineSub) {
+    if (!st.valid) lv_label_set_text(lblTileTimelineSub, "Fertigungsplan & Liste");
+    else if (hasAlert) lv_label_set_text(lblTileTimelineSub, (String(st.alerts.size()) + " Alarm(e) aktiv").c_str());
+    else lv_label_set_text(lblTileTimelineSub, (String(st.productionList.size()) + " Jobs · Plan & Liste").c_str());
+  }
+  updateAlertBannerForScreen(tlAlertBanner, tlAlertLabel, st);
+  updateAlertBannerForScreen(prodAlertBanner, prodAlertLabel, st);
+
+  bool isOnline = st.error.length() == 0 && st.valid;
+  auto setPill = [&](lv_obj_t *pill, lv_obj_t *lbl) {
+    if (!pill || !lbl) return;
+    if (!st.valid && st.error.length() == 0) {
+      lv_label_set_text(lbl, "Lade...");
+      lv_obj_set_style_bg_color(pill, COL_SLATE, 0);
+    } else if (isOnline) {
+      lv_label_set_text(lbl, "Online");
+      lv_obj_set_style_bg_color(pill, lv_color_hex(0x16A34A), 0);
+    } else {
+      lv_label_set_text(lbl, "Offline");
+      lv_obj_set_style_bg_color(pill, lv_color_hex(0xDC2626), 0);
+    }
+  };
+  setPill(tlStatusPill, tlStatusLbl);
+  setPill(prodStatusPill, prodStatusLbl);
+}
+
+static void createDisplayAlertBanner(lv_obj_t *parent, lv_obj_t **outBanner, lv_obj_t **outLabel) {
+  lv_obj_t *b = lv_obj_create(parent);
+  lv_obj_set_size(b, SCREEN_W - 16, TL_ALERT_H);
+  lv_obj_align(b, LV_ALIGN_TOP_MID, 0, TL_TOPBAR_H + 4);
+  lv_obj_set_style_bg_color(b, lv_color_hex(0xDC2626), 0);
+  lv_obj_set_style_border_width(b, 0, 0);
+  lv_obj_set_style_radius(b, 8, 0);
+  lv_obj_set_style_pad_hor(b, 12, 0);
+  lv_obj_set_style_pad_ver(b, 2, 0);
+  lv_obj_clear_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(b, LV_OBJ_FLAG_HIDDEN);
+
+  lv_obj_t *lbl = lv_label_create(b);
+  lv_obj_set_style_text_font(lbl, &fb_font_de_12, 0);
+  lv_obj_set_style_text_color(lbl, COL_WHITE, 0);
+  lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
+  lv_obj_set_width(lbl, SCREEN_W - 84);
+  lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 0, 0);
+
+  // Klick auf Banner springt direkt zum betroffenen Job-Modal
+  lv_obj_add_event_cb(b, [](lv_event_t *) {
+    DisplayProductionState st;
+    if (!copyDisplayProductionSnapshot(st) || st.alerts.empty()) return;
+    String targetId = "";
+    for (const auto &a : st.alerts) {
+      if (a.severity == "critical" && a.jobId != g_dismissedAlertJobId) { targetId = a.jobId; break; }
+    }
+    if (targetId.length() == 0) targetId = st.alerts[0].jobId;
+    DisplayJobRow j;
+    if (findDisplayJobById(st, targetId, j)) openDisplayJobModal(j);
+  }, LV_EVENT_CLICKED, nullptr);
+
+  lv_obj_t *btnX = lv_btn_create(b);
+  lv_obj_set_size(btnX, 28, 24);
+  lv_obj_align(btnX, LV_ALIGN_RIGHT_MID, 4, 0);
+  lv_obj_set_style_bg_opa(btnX, LV_OPA_30, 0);
+  lv_obj_set_style_bg_color(btnX, lv_color_hex(0x000000), 0);
+  lv_obj_set_style_radius(btnX, 6, 0);
+  lv_obj_set_style_shadow_width(btnX, 0, 0);
+  lv_obj_t *lx = lv_label_create(btnX);
+  lv_label_set_text(lx, LV_SYMBOL_CLOSE);
+  lv_obj_set_style_text_font(lx, &fb_font_de_12, 0);
+  lv_obj_set_style_text_color(lx, COL_WHITE, 0);
+  lv_obj_center(lx);
+  lv_obj_add_event_cb(btnX, [](lv_event_t *) {
+    DisplayProductionState st;
+    if (!copyDisplayProductionSnapshot(st) || st.alerts.empty()) return;
+    String shownId = "";
+    for (const auto &a : st.alerts) {
+      if (a.severity == "critical" && a.jobId != g_dismissedAlertJobId) { shownId = a.jobId; break; }
+    }
+    if (shownId.length() == 0) {
+      for (const auto &a : st.alerts) {
+        if (a.jobId != g_dismissedAlertJobId) { shownId = a.jobId; break; }
+      }
+    }
+    if (shownId.length() > 0) {
+      g_dismissedAlertJobId = shownId;
+      updateDisplayAlertBadges();
+    }
+  }, LV_EVENT_CLICKED, nullptr);
+
+  *outBanner = b;
+  *outLabel = lbl;
+}
+
+static void createDisplayNavTopbar(
+    lv_obj_t *parent,
+    bool isTimelineActive,
+    lv_obj_t **outTlDot,
+    lv_obj_t **outProdDot,
+    lv_obj_t **outStatusPill,
+    lv_obj_t **outStatusLbl,
+    bool includeNowBtn) {
+  lv_obj_t *bar = lv_obj_create(parent);
+  lv_obj_set_size(bar, SCREEN_W, TL_TOPBAR_H);
+  lv_obj_align(bar, LV_ALIGN_TOP_MID, 0, 0);
+  lv_obj_set_style_bg_color(bar, COL_CARD_DARK, 0);
+  lv_obj_set_style_border_color(bar, COL_BORDER, 0);
+  lv_obj_set_style_border_width(bar, 1, 0);
+  lv_obj_set_style_border_side(bar, LV_BORDER_SIDE_BOTTOM, 0);
+  lv_obj_set_style_radius(bar, 0, 0);
+  lv_obj_set_style_pad_hor(bar, 10, 0);
+  lv_obj_clear_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *btnBack = lv_btn_create(bar);
+  lv_obj_set_size(btnBack, 76, 36);
+  lv_obj_align(btnBack, LV_ALIGN_LEFT_MID, 0, 0);
+  lv_obj_set_style_bg_color(btnBack, COL_CARD, 0);
+  lv_obj_set_style_border_color(btnBack, COL_BORDER, 0);
+  lv_obj_set_style_border_width(btnBack, 1, 0);
+  lv_obj_set_style_radius(btnBack, 8, 0);
+  lv_obj_set_style_shadow_width(btnBack, 0, 0);
+  lv_obj_t *lb = lv_label_create(btnBack);
+  lv_label_set_text(lb, LV_SYMBOL_LEFT " Home");
+  lv_obj_set_style_text_font(lb, &fb_font_de_12, 0);
+  lv_obj_set_style_text_color(lb, COL_TEXT, 0);
+  lv_obj_center(lb);
+  lv_obj_add_event_cb(btnBack, [](lv_event_t *) { openHomeScreen(); }, LV_EVENT_CLICKED, nullptr);
+
+  // Switcher: Timeline | Fertigungsliste
+  lv_obj_t *btnTl = lv_btn_create(bar);
+  lv_obj_set_size(btnTl, 120, 36);
+  lv_obj_align(btnTl, LV_ALIGN_LEFT_MID, 86, 0);
+  lv_obj_set_style_bg_color(btnTl, isTimelineActive ? COL_BLUE : COL_CARD, 0);
+  lv_obj_set_style_border_color(btnTl, isTimelineActive ? COL_BLUE : COL_BORDER, 0);
+  lv_obj_set_style_border_width(btnTl, 1, 0);
+  lv_obj_set_style_radius(btnTl, 8, 0);
+  lv_obj_set_style_shadow_width(btnTl, 0, 0);
+  lv_obj_t *ltl = lv_label_create(btnTl);
+  lv_label_set_text(ltl, "Timeline");
+  lv_obj_set_style_text_font(ltl, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(ltl, isTimelineActive ? COL_WHITE : COL_TEXT, 0);
+  lv_obj_center(ltl);
+  lv_obj_add_event_cb(btnTl, [](lv_event_t *) { openTimelineScreen(); }, LV_EVENT_CLICKED, nullptr);
+
+  lv_obj_t *dot1 = lv_obj_create(btnTl);
+  lv_obj_set_size(dot1, 10, 10);
+  lv_obj_align(dot1, LV_ALIGN_TOP_RIGHT, -3, 3);
+  lv_obj_set_style_bg_color(dot1, lv_color_hex(0xDC2626), 0);
+  lv_obj_set_style_border_width(dot1, 0, 0);
+  lv_obj_set_style_radius(dot1, LV_RADIUS_CIRCLE, 0);
+  lv_obj_add_flag(dot1, LV_OBJ_FLAG_HIDDEN);
+  *outTlDot = dot1;
+
+  lv_obj_t *btnProd = lv_btn_create(bar);
+  lv_obj_set_size(btnProd, 146, 36);
+  lv_obj_align(btnProd, LV_ALIGN_LEFT_MID, 212, 0);
+  lv_obj_set_style_bg_color(btnProd, !isTimelineActive ? COL_BLUE : COL_CARD, 0);
+  lv_obj_set_style_border_color(btnProd, !isTimelineActive ? COL_BLUE : COL_BORDER, 0);
+  lv_obj_set_style_border_width(btnProd, 1, 0);
+  lv_obj_set_style_radius(btnProd, 8, 0);
+  lv_obj_set_style_shadow_width(btnProd, 0, 0);
+  lv_obj_t *lpr = lv_label_create(btnProd);
+  lv_label_set_text(lpr, "Fertigungsliste");
+  lv_obj_set_style_text_font(lpr, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lpr, !isTimelineActive ? COL_WHITE : COL_TEXT, 0);
+  lv_obj_center(lpr);
+  lv_obj_add_event_cb(btnProd, [](lv_event_t *) { openProdListScreen(); }, LV_EVENT_CLICKED, nullptr);
+
+  lv_obj_t *dot2 = lv_obj_create(btnProd);
+  lv_obj_set_size(dot2, 10, 10);
+  lv_obj_align(dot2, LV_ALIGN_TOP_RIGHT, -3, 3);
+  lv_obj_set_style_bg_color(dot2, lv_color_hex(0xDC2626), 0);
+  lv_obj_set_style_border_width(dot2, 0, 0);
+  lv_obj_set_style_radius(dot2, LV_RADIUS_CIRCLE, 0);
+  lv_obj_add_flag(dot2, LV_OBJ_FLAG_HIDDEN);
+  *outProdDot = dot2;
+
+  // Rechts: Refresh, Status-Pill & optional „• Jetzt“
+  lv_obj_t *btnRef = lv_btn_create(bar);
+  lv_obj_set_size(btnRef, 40, 36);
+  lv_obj_align(btnRef, LV_ALIGN_RIGHT_MID, 0, 0);
+  lv_obj_set_style_bg_color(btnRef, COL_CARD, 0);
+  lv_obj_set_style_border_color(btnRef, COL_BORDER, 0);
+  lv_obj_set_style_border_width(btnRef, 1, 0);
+  lv_obj_set_style_radius(btnRef, 8, 0);
+  lv_obj_set_style_shadow_width(btnRef, 0, 0);
+  lv_obj_t *lr = lv_label_create(btnRef);
+  lv_label_set_text(lr, LV_SYMBOL_REFRESH);
+  lv_obj_set_style_text_font(lr, &fb_font_de_14, 0);
+  lv_obj_set_style_text_color(lr, COL_TEXT, 0);
+  lv_obj_center(lr);
+  lv_obj_add_event_cb(btnRef, [](lv_event_t *) {
+    enqueueNetJob(NET_JOB_FETCH_PRODUCTION, false);
+  }, LV_EVENT_CLICKED, nullptr);
+
+  lv_obj_t *sPill = lv_obj_create(bar);
+  lv_obj_set_size(sPill, 72, 28);
+  lv_obj_align_to(sPill, btnRef, LV_ALIGN_OUT_LEFT_MID, -8, 0);
+  lv_obj_set_style_bg_color(sPill, COL_SLATE, 0);
+  lv_obj_set_style_border_width(sPill, 0, 0);
+  lv_obj_set_style_radius(sPill, 14, 0);
+  lv_obj_clear_flag(sPill, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_t *sLbl = lv_label_create(sPill);
+  lv_label_set_text(sLbl, "Lade...");
+  lv_obj_set_style_text_font(sLbl, &fb_font_de_12, 0);
+  lv_obj_set_style_text_color(sLbl, COL_WHITE, 0);
+  lv_obj_center(sLbl);
+  *outStatusPill = sPill;
+  *outStatusLbl = sLbl;
+
+  if (includeNowBtn) {
+    lv_obj_t *btnNow = lv_btn_create(bar);
+    lv_obj_set_size(btnNow, 80, 36);
+    lv_obj_align_to(btnNow, sPill, LV_ALIGN_OUT_LEFT_MID, -8, 0);
+    lv_obj_set_style_bg_color(btnNow, lv_color_hex(0xDC2626), 0);
+    lv_obj_set_style_bg_opa(btnNow, LV_OPA_20, 0);
+    lv_obj_set_style_border_color(btnNow, lv_color_hex(0xDC2626), 0);
+    lv_obj_set_style_border_width(btnNow, 1, 0);
+    lv_obj_set_style_radius(btnNow, 8, 0);
+    lv_obj_set_style_shadow_width(btnNow, 0, 0);
+    lv_obj_t *ln = lv_label_create(btnNow);
+    lv_label_set_text(ln, LV_SYMBOL_BULLET " Jetzt");
+    lv_obj_set_style_text_font(ln, &fb_font_de_12, 0);
+    lv_obj_set_style_text_color(ln, COL_RED, 0);
+    lv_obj_center(ln);
+    lv_obj_add_event_cb(btnNow, [](lv_event_t *) {
+      renderTimelineUI(true);
+    }, LV_EVENT_CLICKED, nullptr);
+  }
+}
+
+static void onTlGridScroll(lv_event_t *) {
+  if (g_tlScrollSyncing || !contTlGrid) return;
+  g_tlScrollSyncing = true;
+  lv_coord_t sx = lv_obj_get_scroll_x(contTlGrid);
+  lv_coord_t sy = lv_obj_get_scroll_y(contTlGrid);
+  if (contTlTimeHeader) lv_obj_scroll_to_x(contTlTimeHeader, sx, LV_ANIM_OFF);
+  if (contTlDevices) lv_obj_scroll_to_y(contTlDevices, sy, LV_ANIM_OFF);
+  g_tlScrollSyncing = false;
+}
+
+static void onTlDevicesScroll(lv_event_t *) {
+  if (g_tlScrollSyncing || !contTlDevices || !contTlGrid) return;
+  g_tlScrollSyncing = true;
+  lv_coord_t sy = lv_obj_get_scroll_y(contTlDevices);
+  lv_obj_scroll_to_y(contTlGrid, sy, LV_ANIM_OFF);
+  g_tlScrollSyncing = false;
+}
+
+static void buildTimelineScreen() {
+  scrTimeline = lv_obj_create(nullptr);
+  lv_obj_set_style_bg_color(scrTimeline, COL_BG, 0);
+  lv_obj_set_style_bg_opa(scrTimeline, LV_OPA_COVER, 0);
+  lv_obj_clear_flag(scrTimeline, LV_OBJ_FLAG_SCROLLABLE);
+
+  createDisplayNavTopbar(
+    scrTimeline, true,
+    &tlNavAlertDot, &tlNavProdAlertDot,
+    &tlStatusPill, &tlStatusLbl,
+    true
+  );
+  createDisplayAlertBanner(scrTimeline, &tlAlertBanner, &tlAlertLabel);
+
+  const lv_coord_t bodyY = TL_TOPBAR_H + 40;
+  const lv_coord_t bodyH = SCREEN_H - bodyY;
+
+  // Fixierte Ecke oben links ("GERÄT")
+  lv_obj_t *corner = lv_obj_create(scrTimeline);
+  lv_obj_set_size(corner, TL_DEV_COL_W, TL_HEADER_H);
+  lv_obj_set_pos(corner, 0, bodyY);
+  lv_obj_set_style_bg_color(corner, COL_CARD_DARK, 0);
+  lv_obj_set_style_border_color(corner, COL_BORDER, 0);
+  lv_obj_set_style_border_width(corner, 1, 0);
+  lv_obj_set_style_radius(corner, 0, 0);
+  lv_obj_clear_flag(corner, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_t *lDev = lv_label_create(corner);
+  lv_label_set_text(lDev, "GERÄT");
+  lv_obj_set_style_text_font(lDev, &fb_font_de_12, 0);
+  lv_obj_set_style_text_color(lDev, COL_MUTED, 0);
+  lv_obj_align(lDev, LV_ALIGN_LEFT_MID, 10, 0);
+
+  // Synchronisierte Stunden-Kopfzeile
+  contTlTimeHeader = lv_obj_create(scrTimeline);
+  lv_obj_set_size(contTlTimeHeader, SCREEN_W - TL_DEV_COL_W, TL_HEADER_H);
+  lv_obj_set_pos(contTlTimeHeader, TL_DEV_COL_W, bodyY);
+  lv_obj_set_style_bg_color(contTlTimeHeader, COL_CARD_DARK, 0);
+  lv_obj_set_style_border_color(contTlTimeHeader, COL_BORDER, 0);
+  lv_obj_set_style_border_width(contTlTimeHeader, 1, 0);
+  lv_obj_set_style_border_side(contTlTimeHeader, LV_BORDER_SIDE_BOTTOM, 0);
+  lv_obj_set_style_radius(contTlTimeHeader, 0, 0);
+  lv_obj_set_style_pad_all(contTlTimeHeader, 0, 0);
+  lv_obj_set_scroll_dir(contTlTimeHeader, LV_DIR_HOR);
+  lv_obj_set_scrollbar_mode(contTlTimeHeader, LV_SCROLLBAR_MODE_OFF);
+  contTlTimeInner = lv_obj_create(contTlTimeHeader);
+  lv_obj_set_style_bg_opa(contTlTimeInner, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(contTlTimeInner, 0, 0);
+  lv_obj_set_style_pad_all(contTlTimeInner, 0, 0);
+  lv_obj_clear_flag(contTlTimeInner, LV_OBJ_FLAG_SCROLLABLE);
+
+  // Fixierte linke Geräte-Spalte (vertikal gesynct)
+  contTlDevices = lv_obj_create(scrTimeline);
+  lv_obj_set_size(contTlDevices, TL_DEV_COL_W, bodyH - TL_HEADER_H);
+  lv_obj_set_pos(contTlDevices, 0, bodyY + TL_HEADER_H);
+  lv_obj_set_style_bg_color(contTlDevices, COL_CARD, 0);
+  lv_obj_set_style_border_color(contTlDevices, COL_BORDER, 0);
+  lv_obj_set_style_border_width(contTlDevices, 1, 0);
+  lv_obj_set_style_border_side(contTlDevices, LV_BORDER_SIDE_RIGHT, 0);
+  lv_obj_set_style_radius(contTlDevices, 0, 0);
+  lv_obj_set_style_pad_all(contTlDevices, 0, 0);
+  lv_obj_set_scroll_dir(contTlDevices, LV_DIR_VER);
+  lv_obj_set_scrollbar_mode(contTlDevices, LV_SCROLLBAR_MODE_OFF);
+  lv_obj_add_event_cb(contTlDevices, onTlDevicesScroll, LV_EVENT_SCROLL, nullptr);
+
+  // Scrollbares Haupt-Raster (horizontal + vertikal per Finger wischen)
+  contTlGrid = lv_obj_create(scrTimeline);
+  lv_obj_set_size(contTlGrid, SCREEN_W - TL_DEV_COL_W, bodyH - TL_HEADER_H);
+  lv_obj_set_pos(contTlGrid, TL_DEV_COL_W, bodyY + TL_HEADER_H);
+  lv_obj_set_style_bg_color(contTlGrid, COL_BG, 0);
+  lv_obj_set_style_border_width(contTlGrid, 0, 0);
+  lv_obj_set_style_radius(contTlGrid, 0, 0);
+  lv_obj_set_style_pad_all(contTlGrid, 0, 0);
+  lv_obj_set_scroll_dir(contTlGrid, (lv_dir_t)(LV_DIR_HOR | LV_DIR_VER));
+  lv_obj_clear_flag(contTlGrid, LV_OBJ_FLAG_SCROLL_ELASTIC);
+  lv_obj_add_event_cb(contTlGrid, onTlGridScroll, LV_EVENT_SCROLL, nullptr);
+  contTlGridInner = lv_obj_create(contTlGrid);
+  lv_obj_set_style_bg_opa(contTlGridInner, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(contTlGridInner, 0, 0);
+  lv_obj_set_style_pad_all(contTlGridInner, 0, 0);
+  lv_obj_clear_flag(contTlGridInner, LV_OBJ_FLAG_SCROLLABLE);
+}
+
+static void renderTimelineUI(bool forceScrollNow) {
+  if (!contTlGridInner || !contTlDevices || !contTlTimeInner) return;
+
+  lv_coord_t prevScrollX = lv_obj_get_scroll_x(contTlGrid);
+  lv_coord_t prevScrollY = lv_obj_get_scroll_y(contTlGrid);
+
+  DisplayProductionState st;
+  copyDisplayProductionSnapshot(st);
+
+  lv_obj_clean(contTlTimeInner);
+  lv_obj_clean(contTlDevices);
+  lv_obj_clean(contTlGridInner);
+
+  if (!st.valid || st.devices.empty() || st.windowEndMs <= st.windowStartMs) {
+    lv_obj_set_size(contTlGridInner, SCREEN_W - TL_DEV_COL_W, 120);
+    lv_obj_t *lEmpty = lv_label_create(contTlGridInner);
+    lv_label_set_text(lEmpty, st.error.length() > 0 ? ("Verbindungsfehler: " + st.error).c_str() : "Lade Fertigungs-Timeline...");
+    lv_obj_set_style_text_font(lEmpty, &fb_font_de_14, 0);
+    lv_obj_set_style_text_color(lEmpty, COL_MUTED, 0);
+    lv_obj_align(lEmpty, LV_ALIGN_CENTER, 0, 0);
+    return;
+  }
+
+  int64_t winMs = st.windowEndMs - st.windowStartMs;
+  double totalHours = (double)winMs / 3600000.0;
+  lv_coord_t gridW = (lv_coord_t)(totalHours * TL_PX_PER_HOUR);
+  if (gridW < SCREEN_W - TL_DEV_COL_W) gridW = SCREEN_W - TL_DEV_COL_W;
+  lv_coord_t gridH = (lv_coord_t)(st.devices.size() * TL_ROW_H);
+
+  lv_obj_set_size(contTlTimeInner, gridW, TL_HEADER_H);
+  lv_obj_set_size(contTlGridInner, gridW, gridH);
+
+  auto msToX = [&](int64_t ms) -> lv_coord_t {
+    if (ms <= st.windowStartMs) return 0;
+    if (ms >= st.windowEndMs) return gridW;
+    return (lv_coord_t)(((double)(ms - st.windowStartMs) / (double)winMs) * (double)gridW);
+  };
+
+  // 1. Ruhezeit-Schattierung (vorberechnet aus Backend)
+  for (const auto &rb : st.restBlocks) {
+    lv_coord_t rx1 = msToX(rb.startMs);
+    lv_coord_t rx2 = msToX(rb.endMs);
+    if (rx2 <= rx1) continue;
+    lv_obj_t *shade = lv_obj_create(contTlGridInner);
+    lv_obj_set_pos(shade, rx1, 0);
+    lv_obj_set_size(shade, rx2 - rx1, gridH);
+    lv_obj_set_style_bg_color(shade, lv_color_hex(0x64748B), 0);
+    lv_obj_set_style_bg_opa(shade, LV_OPA_10, 0);
+    lv_obj_set_style_border_width(shade, 0, 0);
+    lv_obj_set_style_radius(shade, 0, 0);
+    lv_obj_clear_flag(shade, LV_OBJ_FLAG_CLICKABLE);
+  }
+
+  // 2. Stunden-Skala (alle 2 Stunden) & vertikale Linien
+  int64_t firstHourMs = ((st.windowStartMs + 3599999LL) / 3600000LL) * 3600000LL;
+  for (int64_t t = firstHourMs; t < st.windowEndMs; t += 2 * 3600000LL) {
+    lv_coord_t x = msToX(t);
+    time_t secs = (time_t)(t / 1000LL);
+    struct tm lt;
+    localtime_r(&secs, &lt);
+    char buf[16];
+    if (lt.tm_hour == 0) snprintf(buf, sizeof(buf), "%02d.%02d.", lt.tm_mday, lt.tm_mon + 1);
+    else snprintf(buf, sizeof(buf), "%02d:00", lt.tm_hour);
+
+    lv_obj_t *lblH = lv_label_create(contTlTimeInner);
+    lv_label_set_text(lblH, buf);
+    lv_obj_set_style_text_font(lblH, &fb_font_de_12, 0);
+    lv_obj_set_style_text_color(lblH, lt.tm_hour == 0 ? COL_BLUE : COL_MUTED, 0);
+    lv_obj_set_pos(lblH, x + 3, 6);
+
+    lv_obj_t *line = lv_obj_create(contTlGridInner);
+    lv_obj_set_pos(line, x, 0);
+    lv_obj_set_size(line, 1, gridH);
+    lv_obj_set_style_bg_color(line, COL_BORDER, 0);
+    lv_obj_set_style_bg_opa(line, LV_OPA_60, 0);
+    lv_obj_set_style_border_width(line, 0, 0);
+    lv_obj_clear_flag(line, LV_OBJ_FLAG_CLICKABLE);
+  }
+
+  // 3. Gerätezeilen (fixiert links + horizontale Trennlinien rechts)
+  for (size_t i = 0; i < st.devices.size(); i++) {
+    const auto &dev = st.devices[i];
+    lv_coord_t y = (lv_coord_t)(i * TL_ROW_H);
+
+    lv_obj_t *row = lv_obj_create(contTlDevices);
+    lv_obj_set_size(row, TL_DEV_COL_W, TL_ROW_H);
+    lv_obj_set_pos(row, 0, y);
+    lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_color(row, COL_BORDER, 0);
+    lv_obj_set_style_border_width(row, 1, 0);
+    lv_obj_set_style_border_side(row, LV_BORDER_SIDE_BOTTOM, 0);
+    lv_obj_set_style_radius(row, 0, 0);
+    lv_obj_set_style_pad_all(row, 0, 0);
+    lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *dot = lv_obj_create(row);
+    lv_obj_set_size(dot, 10, 10);
+    lv_obj_set_pos(dot, 8, 12);
+    lv_obj_set_style_bg_color(dot, displayDeviceDotColor(dev.status), 0);
+    lv_obj_set_style_border_width(dot, 0, 0);
+    lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
+
+    lv_obj_t *ln = lv_label_create(row);
+    lv_label_set_text(ln, dev.name.c_str());
+    lv_label_set_long_mode(ln, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(ln, TL_DEV_COL_W - 26);
+    lv_obj_set_pos(ln, 22, 8);
+    lv_obj_set_style_text_font(ln, &fb_font_de_12, 0);
+    lv_obj_set_style_text_color(ln, COL_TEXT, 0);
+
+    lv_obj_t *ls = lv_label_create(row);
+    lv_label_set_text(ls, dev.statusLabel.c_str());
+    lv_label_set_long_mode(ls, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(ls, TL_DEV_COL_W - 26);
+    lv_obj_set_pos(ls, 22, 28);
+    lv_obj_set_style_text_font(ls, &fb_font_de_12, 0);
+    lv_obj_set_style_text_color(ls, COL_MUTED, 0);
+
+    lv_obj_t *lane = lv_obj_create(contTlGridInner);
+    lv_obj_set_pos(lane, 0, y + TL_ROW_H - 1);
+    lv_obj_set_size(lane, gridW, 1);
+    lv_obj_set_style_bg_color(lane, COL_BORDER, 0);
+    lv_obj_set_style_border_width(lane, 0, 0);
+    lv_obj_clear_flag(lane, LV_OBJ_FLAG_CLICKABLE);
+  }
+
+  // 4. Job-Balken (1:1 Farbcodierung)
+  for (size_t ji = 0; ji < st.timelineJobs.size(); ji++) {
+    const auto &j = st.timelineJobs[ji];
+    int rowIdx = -1;
+    for (size_t di = 0; di < st.devices.size(); di++) {
+      if (st.devices[di].id == j.deviceId) { rowIdx = (int)di; break; }
+    }
+    if (rowIdx < 0) continue;
+
+    lv_coord_t bx1 = msToX(j.startMs);
+    lv_coord_t bx2 = msToX(j.endMs);
+    lv_coord_t bw = bx2 - bx1;
+    if (bw < 34) bw = 34;
+    lv_coord_t by = (lv_coord_t)(rowIdx * TL_ROW_H + 6);
+    lv_color_t col = displayVisualColor(j.visualState);
+
+    lv_obj_t *bar = lv_btn_create(contTlGridInner);
+    lv_obj_set_pos(bar, bx1, by);
+    lv_obj_set_size(bar, bw, TL_BAR_H);
+    lv_obj_set_style_bg_color(bar, col, 0);
+    lv_obj_set_style_bg_opa(bar, j.isExternal ? LV_OPA_70 : LV_OPA_90, 0);
+    lv_obj_set_style_border_color(bar, col, 0);
+    lv_obj_set_style_border_width(bar, 1, 0);
+    lv_obj_set_style_radius(bar, 8, 0);
+    lv_obj_set_style_pad_hor(bar, 6, 0);
+    lv_obj_set_style_pad_ver(bar, 2, 0);
+    lv_obj_set_style_shadow_width(bar, 0, 0);
+
+    String labelTxt = j.orderNumber;
+    if (bw >= 90) labelTxt += " · " + j.title;
+    if (j.autoShifted && j.shiftedByMinutes > 0 && bw >= 70) {
+      labelTxt += " (+" + String(j.shiftedByMinutes) + "m)";
+    }
+    lv_obj_t *lbl = lv_label_create(bar);
+    lv_label_set_text(lbl, labelTxt.c_str());
+    lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(lbl, bw - 14);
+    lv_obj_align(lbl, LV_ALIGN_TOP_LEFT, 0, 4);
+    lv_obj_set_style_text_font(lbl, &fb_font_de_12, 0);
+    lv_obj_set_style_text_color(lbl, COL_WHITE, 0);
+
+    if (j.visualState == "active") {
+      lv_obj_t *pbar = lv_bar_create(bar);
+      lv_obj_set_size(pbar, bw - 12, 6);
+      lv_obj_align(pbar, LV_ALIGN_BOTTOM_LEFT, 0, -2);
+      lv_bar_set_range(pbar, 0, 100);
+      lv_bar_set_value(pbar, j.progressPercent, LV_ANIM_OFF);
+      lv_obj_set_style_bg_color(pbar, lv_color_hex(0x052E16), LV_PART_MAIN);
+      lv_obj_set_style_bg_opa(pbar, LV_OPA_50, LV_PART_MAIN);
+      lv_obj_set_style_bg_color(pbar, COL_WHITE, LV_PART_INDICATOR);
+      lv_obj_set_style_radius(pbar, 3, LV_PART_MAIN);
+      lv_obj_set_style_radius(pbar, 3, LV_PART_INDICATOR);
+    } else if (bw >= 90) {
+      lv_obj_t *lSub = lv_label_create(bar);
+      lv_label_set_text(lSub, j.etaLabel.c_str());
+      lv_label_set_long_mode(lSub, LV_LABEL_LONG_DOT);
+      lv_obj_set_width(lSub, bw - 14);
+      lv_obj_align(lSub, LV_ALIGN_BOTTOM_LEFT, 0, -2);
+      lv_obj_set_style_text_font(lSub, &fb_font_de_12, 0);
+      lv_obj_set_style_text_color(lSub, COL_WHITE, 0);
+      lv_obj_set_style_text_opa(lSub, LV_OPA_80, 0);
+    }
+
+    lv_obj_add_event_cb(bar, [](lv_event_t *e) {
+      uintptr_t idx = (uintptr_t)lv_event_get_user_data(e);
+      DisplayProductionState snap;
+      if (copyDisplayProductionSnapshot(snap) && idx < snap.timelineJobs.size()) {
+        openDisplayJobModal(snap.timelineJobs[idx]);
+      }
+    }, LV_EVENT_CLICKED, (void *)(uintptr_t)ji);
+  }
+
+  // 5. Rote vertikale JETZT-Linie
+  lv_coord_t nowX = msToX(st.serverTimeMs);
+  lv_obj_t *nowLine = lv_obj_create(contTlGridInner);
+  lv_obj_set_pos(nowLine, nowX, 0);
+  lv_obj_set_size(nowLine, 2, gridH);
+  lv_obj_set_style_bg_color(nowLine, lv_color_hex(0xDC2626), 0);
+  lv_obj_set_style_border_width(nowLine, 0, 0);
+  lv_obj_clear_flag(nowLine, LV_OBJ_FLAG_CLICKABLE);
+
+  // Scroll-Position erhalten (kein Springen beim Polling!) oder einmalig auf JETZT zentrieren
+  g_tlScrollSyncing = true;
+  if (forceScrollNow || !g_tlInitialScrollDone) {
+    lv_coord_t targetX = nowX > 60 ? (nowX - 60) : 0;
+    lv_obj_scroll_to(contTlGrid, targetX, 0, LV_ANIM_OFF);
+    lv_obj_scroll_to_x(contTlTimeHeader, targetX, LV_ANIM_OFF);
+    lv_obj_scroll_to_y(contTlDevices, 0, LV_ANIM_OFF);
+    g_tlInitialScrollDone = true;
+  } else {
+    lv_obj_scroll_to(contTlGrid, prevScrollX, prevScrollY, LV_ANIM_OFF);
+    lv_obj_scroll_to_x(contTlTimeHeader, prevScrollX, LV_ANIM_OFF);
+    lv_obj_scroll_to_y(contTlDevices, prevScrollY, LV_ANIM_OFF);
+  }
+  g_tlScrollSyncing = false;
+}
+
+static void buildProdListScreen() {
+  scrProdList = lv_obj_create(nullptr);
+  lv_obj_set_style_bg_color(scrProdList, COL_BG, 0);
+  lv_obj_set_style_bg_opa(scrProdList, LV_OPA_COVER, 0);
+  lv_obj_clear_flag(scrProdList, LV_OBJ_FLAG_SCROLLABLE);
+
+  createDisplayNavTopbar(
+    scrProdList, false,
+    &prodNavTlAlertDot, &prodNavAlertDot,
+    &prodStatusPill, &prodStatusLbl,
+    false
+  );
+  createDisplayAlertBanner(scrProdList, &prodAlertBanner, &prodAlertLabel);
+
+  // Filter-Leiste (große Touch-Pills mit Zähler)
+  lv_obj_t *fBar = lv_obj_create(scrProdList);
+  lv_obj_set_size(fBar, SCREEN_W - 16, 44);
+  lv_obj_set_pos(fBar, 8, TL_TOPBAR_H + 40);
+  lv_obj_set_style_bg_opa(fBar, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(fBar, 0, 0);
+  lv_obj_set_style_pad_all(fBar, 0, 0);
+  lv_obj_set_style_pad_column(fBar, 10, 0);
+  lv_obj_set_flex_flow(fBar, LV_FLEX_FLOW_ROW);
+  lv_obj_clear_flag(fBar, LV_OBJ_FLAG_SCROLLABLE);
+
+  const char *fNames[4] = {"Alle", "Aktiv", "Bereit", "Verzögert"};
+  for (int i = 0; i < 4; i++) {
+    lv_obj_t *btn = lv_btn_create(fBar);
+    lv_obj_set_size(btn, 140, 38);
+    lv_obj_set_style_radius(btn, 19, 0);
+    lv_obj_set_style_border_width(btn, 1, 0);
+    lv_obj_set_style_shadow_width(btn, 0, 0);
+    lv_obj_t *lbl = lv_label_create(btn);
+    lv_label_set_text(lbl, fNames[i]);
+    lv_obj_set_style_text_font(lbl, &fb_font_de_14, 0);
+    lv_obj_center(lbl);
+    lv_obj_add_event_cb(btn, [](lv_event_t *e) {
+      g_prodFilterIdx = (uint8_t)(uintptr_t)lv_event_get_user_data(e);
+      renderProdListUI();
+    }, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
+    prodFilterBtns[i] = btn;
+    prodFilterLbls[i] = lbl;
+  }
+
+  contProdList = lv_obj_create(scrProdList);
+  lv_obj_set_size(contProdList, SCREEN_W - 16, SCREEN_H - (TL_TOPBAR_H + 92));
+  lv_obj_set_pos(contProdList, 8, TL_TOPBAR_H + 88);
+  lv_obj_set_style_bg_opa(contProdList, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(contProdList, 0, 0);
+  lv_obj_set_style_pad_all(contProdList, 4, 0);
+  lv_obj_set_style_pad_row(contProdList, 8, 0);
+  lv_obj_set_flex_flow(contProdList, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_scroll_dir(contProdList, LV_DIR_VER);
+  lv_obj_clear_flag(contProdList, LV_OBJ_FLAG_SCROLL_ELASTIC);
+}
+
+static void renderProdListUI() {
+  if (!contProdList) return;
+  lv_coord_t prevScrollY = lv_obj_get_scroll_y(contProdList);
+
+  DisplayProductionState st;
+  copyDisplayProductionSnapshot(st);
+
+  int cntAll = 0, cntAct = 0, cntReady = 0, cntDel = 0;
+  for (const auto &j : st.productionList) {
+    cntAll++;
+    if (j.filterBucket == "active") cntAct++;
+    else if (j.filterBucket == "delayed") cntDel++;
+    else cntReady++;
+  }
+  int counts[4] = {cntAll, cntAct, cntReady, cntDel};
+  const char *names[4] = {"Alle", "Aktiv", "Bereit", "Verzögert"};
+  for (int i = 0; i < 4; i++) {
+    if (!prodFilterBtns[i] || !prodFilterLbls[i]) continue;
+    bool active = (g_prodFilterIdx == i);
+    lv_obj_set_style_bg_color(prodFilterBtns[i], active ? COL_BLUE : COL_CARD, 0);
+    lv_obj_set_style_border_color(prodFilterBtns[i], active ? COL_BLUE : COL_BORDER, 0);
+    lv_obj_set_style_text_color(prodFilterLbls[i], active ? COL_WHITE : COL_TEXT, 0);
+    String txt = String(names[i]) + " (" + String(counts[i]) + ")";
+    lv_label_set_text(prodFilterLbls[i], txt.c_str());
+  }
+
+  lv_obj_clean(contProdList);
+
+  int shown = 0;
+  for (size_t i = 0; i < st.productionList.size(); i++) {
+    const auto &j = st.productionList[i];
+    if (g_prodFilterIdx == 1 && j.filterBucket != "active") continue;
+    if (g_prodFilterIdx == 2 && j.filterBucket != "ready") continue;
+    if (g_prodFilterIdx == 3 && j.filterBucket != "delayed") continue;
+    shown++;
+
+    lv_color_t accent = displayVisualColor(j.visualState);
+    lv_obj_t *card = lv_obj_create(contProdList);
+    lv_obj_set_size(card, SCREEN_W - 28, 72);
+    lv_obj_set_style_bg_color(card, COL_CARD, 0);
+    lv_obj_set_style_border_color(card, COL_BORDER, 0);
+    lv_obj_set_style_border_width(card, 1, 0);
+    lv_obj_set_style_radius(card, 12, 0);
+    lv_obj_set_style_pad_all(card, 0, 0);
+    lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+    // 4px linker Farbindikator
+    lv_obj_t *stripe = lv_obj_create(card);
+    lv_obj_set_size(stripe, 5, 70);
+    lv_obj_set_pos(stripe, 0, 0);
+    lv_obj_set_style_bg_color(stripe, accent, 0);
+    lv_obj_set_style_border_width(stripe, 0, 0);
+    lv_obj_set_style_radius(stripe, 4, 0);
+    lv_obj_clear_flag(stripe, LV_OBJ_FLAG_CLICKABLE);
+
+    // Zeile 1: Auftragsnummer + Titel
+    lv_obj_t *l1 = lv_label_create(card);
+    String t1 = j.orderNumber + "  ·  " + j.title;
+    lv_label_set_text(l1, t1.c_str());
+    lv_label_set_long_mode(l1, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(l1, SCREEN_W - 180);
+    lv_obj_set_pos(l1, 16, 12);
+    lv_obj_set_style_text_font(l1, &fb_font_de_16, 0);
+    lv_obj_set_style_text_color(l1, COL_TEXT, 0);
+
+    // Zeile 2: Gerät + ETA + Dauer + Gewicht
+    lv_obj_t *l2 = lv_label_create(card);
+    String t2 = j.deviceName + "  ·  " + j.etaLabel + "  ·  " + displayFmtDurMin(j.durationMinutes);
+    if (j.weightGrams > 0.1f) t2 += "  ·  " + String(j.weightGrams, 1) + " g";
+    lv_label_set_text(l2, t2.c_str());
+    lv_label_set_long_mode(l2, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(l2, SCREEN_W - 180);
+    lv_obj_set_pos(l2, 16, 38);
+    lv_obj_set_style_text_font(l2, &fb_font_de_12, 0);
+    lv_obj_set_style_text_color(l2, COL_MUTED, 0);
+
+    // Fortschrittsbalken unten bei aktiven Jobs
+    if (j.visualState == "active") {
+      lv_obj_t *pb = lv_bar_create(card);
+      lv_obj_set_size(pb, SCREEN_W - 42, 5);
+      lv_obj_set_pos(pb, 8, 63);
+      lv_bar_set_range(pb, 0, 100);
+      lv_bar_set_value(pb, j.progressPercent, LV_ANIM_OFF);
+      lv_obj_set_style_bg_color(pb, COL_BORDER, LV_PART_MAIN);
+      lv_obj_set_style_bg_color(pb, lv_color_hex(0x16A34A), LV_PART_INDICATOR);
+    }
+
+    // Rechte Seite: Direkt-Button (Start / Rüsten) oder Status-Badge
+    if (j.availableAction == "start" || j.availableAction == "setup") {
+      bool isStart = (j.availableAction == "start");
+      lv_obj_t *btnAct = lv_btn_create(card);
+      lv_obj_set_size(btnAct, 98, 44);
+      lv_obj_align(btnAct, LV_ALIGN_RIGHT_MID, -12, 0);
+      lv_obj_set_style_bg_color(btnAct, isStart ? COL_BLUE : lv_color_hex(0xD97706), 0);
+      lv_obj_set_style_radius(btnAct, 10, 0);
+      lv_obj_set_style_shadow_width(btnAct, 0, 0);
+      lv_obj_t *la = lv_label_create(btnAct);
+      lv_label_set_text(la, isStart ? "Start" : "Rüsten");
+      lv_obj_set_style_text_font(la, &fb_font_de_14, 0);
+      lv_obj_set_style_text_color(la, COL_WHITE, 0);
+      lv_obj_center(la);
+      lv_obj_add_event_cb(btnAct, [](lv_event_t *e) {
+        uintptr_t idx = (uintptr_t)lv_event_get_user_data(e);
+        DisplayProductionState snap;
+        if (copyDisplayProductionSnapshot(snap) && idx < snap.productionList.size()) {
+          openDisplayJobModal(snap.productionList[idx]);
+        }
+      }, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
+    } else {
+      lv_obj_t *badge = lv_obj_create(card);
+      lv_obj_set_size(badge, 98, 30);
+      lv_obj_align(badge, LV_ALIGN_RIGHT_MID, -12, 0);
+      lv_obj_set_style_bg_color(badge, accent, 0);
+      lv_obj_set_style_bg_opa(badge, LV_OPA_20, 0);
+      lv_obj_set_style_border_color(badge, accent, 0);
+      lv_obj_set_style_border_width(badge, 1, 0);
+      lv_obj_set_style_radius(badge, 15, 0);
+      lv_obj_clear_flag(badge, LV_OBJ_FLAG_SCROLLABLE);
+      lv_obj_t *lbd = lv_label_create(badge);
+      const char *bTxt = j.visualState == "active" ? "Läuft" : (j.isExternal ? "Extern" : (j.isStartDelayed ? "Verzögert" : "Blockiert"));
+      lv_label_set_text(lbd, bTxt);
+      lv_obj_set_style_text_font(lbd, &fb_font_de_12, 0);
+      lv_obj_set_style_text_color(lbd, accent, 0);
+      lv_obj_center(lbd);
+    }
+
+    // Tipp auf Karte öffnet ebenfalls das Detail-Modal
+    lv_obj_add_event_cb(card, [](lv_event_t *e) {
+      uintptr_t idx = (uintptr_t)lv_event_get_user_data(e);
+      DisplayProductionState snap;
+      if (copyDisplayProductionSnapshot(snap) && idx < snap.productionList.size()) {
+        openDisplayJobModal(snap.productionList[idx]);
+      }
+    }, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
+  }
+
+  if (shown == 0) {
+    lv_obj_t *lNone = lv_label_create(contProdList);
+    lv_label_set_text(lNone, st.valid ? "Keine Jobs in diesem Filter." : "Lade Fertigungsliste...");
+    lv_obj_set_style_text_font(lNone, &fb_font_de_14, 0);
+    lv_obj_set_style_text_color(lNone, COL_MUTED, 0);
+  }
+
+  lv_obj_scroll_to_y(contProdList, prevScrollY, LV_ANIM_OFF);
+}
+
+void openTimelineScreen() {
+  activeScreen = SCR_TIMELINE;
+  lv_scr_load(scrTimeline);
+  updateDisplayAlertBadges();
+  renderTimelineUI(false);
+  if (cfg.fbToken.length() > 0) {
+    enqueueNetJob(NET_JOB_FETCH_PRODUCTION, false);
+  }
+}
+
+void openProdListScreen() {
+  activeScreen = SCR_PRODUCTION_LIST;
+  lv_scr_load(scrProdList);
+  updateDisplayAlertBadges();
+  renderProdListUI();
+  if (cfg.fbToken.length() > 0) {
+    enqueueNetJob(NET_JOB_FETCH_PRODUCTION, false);
+  }
+}
+
 static void rebuildAllScreensForTheme() {
   ActiveScreenId prevScreen = activeScreen;
   uint8_t prevWizStep = wizStep;
@@ -9378,12 +10800,16 @@ static void rebuildAllScreensForTheme() {
   lv_obj_t *oldUnitDet  = scrUnitDetail;
   lv_obj_t *oldOrders   = scrOrders;
   lv_obj_t *oldOrdDet   = scrOrderDetail;
+  lv_obj_t *oldTl       = scrTimeline;
+  lv_obj_t *oldProd     = scrProdList;
   lv_obj_t *oldNfcAss   = scrNfcAssign;
   lv_obj_t *oldNfc      = scrNfc;
   lv_obj_t *oldSettings = scrSettings;
 
   closePowerModal();
   closeWifiScanModal();
+  closeDisplayJobModal();
+  g_tlInitialScrollDone = false;
   if (editorOverlay) {
     lv_obj_del(editorOverlay);
     editorOverlay = nullptr;
@@ -9406,6 +10832,8 @@ static void rebuildAllScreensForTheme() {
   buildUnitDetailScreen();
   buildOrdersScreen();
   buildOrderDetailScreen();
+  buildTimelineScreen();
+  buildProdListScreen();
   buildNfcAssignScreen();
   buildNfcScreen();
   buildSettingsScreen();
@@ -9432,6 +10860,8 @@ static void rebuildAllScreensForTheme() {
   if (oldUnitDet)  lv_obj_del(oldUnitDet);
   if (oldOrders)   lv_obj_del(oldOrders);
   if (oldOrdDet)   lv_obj_del(oldOrdDet);
+  if (oldTl)       lv_obj_del(oldTl);
+  if (oldProd)     lv_obj_del(oldProd);
   if (oldNfcAss)   lv_obj_del(oldNfcAss);
   if (oldNfc)      lv_obj_del(oldNfc);
   if (oldSettings) lv_obj_del(oldSettings);
@@ -9511,6 +10941,8 @@ void setup() {
   buildUnitDetailScreen();
   buildOrdersScreen();
   buildOrderDetailScreen();
+  buildTimelineScreen();
+  buildProdListScreen();
   buildNfcAssignScreen();
   buildNfcScreen();
   buildSettingsScreen();
@@ -9569,6 +11001,10 @@ void loop() {
   bool needUnitDetailRender = false;
   bool needOrdersRender = false;
   bool needOrderDetailRender = false;
+  bool needDisplayProdRender = false;
+  bool didDisplayAction = false;
+  bool displayActionOk = false;
+  String displayActionMsg;
   bool gotOrderThumb = false;
   int orderThumbId = 0;
   uint8_t *orderThumbBuf = nullptr;
@@ -9649,6 +11085,16 @@ void loop() {
       if (netState.orderDetailReady) {
         netState.orderDetailReady = false;
         needOrderDetailRender = true;
+      }
+      if (netState.displayProdReady) {
+        netState.displayProdReady = false;
+        needDisplayProdRender = true;
+      }
+      if (netState.displayActionReady) {
+        netState.displayActionReady = false;
+        didDisplayAction = true;
+        displayActionOk = netState.displayActionOk;
+        displayActionMsg = netState.displayActionMsg;
       }
       if (netState.orderThumbReady) {
         netState.orderThumbReady = false;
@@ -9784,6 +11230,25 @@ void loop() {
       enqueueNetJob(NET_JOB_FETCH_ORDER_THUMBNAIL, false, "", thumbOrdId);
     }
   }
+  if (needDisplayProdRender) {
+    updateDisplayAlertBadges();
+    if (activeScreen == SCR_TIMELINE) {
+      renderTimelineUI(false);
+    } else if (activeScreen == SCR_PRODUCTION_LIST) {
+      renderProdListUI();
+    }
+  }
+  if (didDisplayAction) {
+    closeDisplayJobModal();
+    showNfcToast(
+      String(displayActionOk ? LV_SYMBOL_OK "  " : LV_SYMBOL_WARNING "  ") + displayActionMsg,
+      displayActionOk ? COL_GREEN : COL_RED,
+      displayActionOk ? 2600 : 3600
+    );
+    updateDisplayAlertBadges();
+    if (activeScreen == SCR_TIMELINE) renderTimelineUI(false);
+    else if (activeScreen == SCR_PRODUCTION_LIST) renderProdListUI();
+  }
   if (gotOrderThumb) {
     if (activeScreen == SCR_ORDER_DETAIL && selectedOrderId == orderThumbId) {
       if (orderThumbBuf && orderThumbW > 0 && orderThumbH > 0) {
@@ -9911,6 +11376,21 @@ void loop() {
     if ((millis() - lastOrdersAutoRefreshMs) >= (uint32_t)cfg.autoRefreshSec * 1000UL) {
       lastOrdersAutoRefreshMs = millis();
       enqueueNetJob(NET_JOB_FETCH_ORDERS, false);
+    }
+  }
+
+  // Smart-Polling für Thin-Client Timeline & Fertigungsliste (8 Sek. bei aktivem Druck, sonst 30 Sek.)
+  if (!screenIsSleeping && (activeScreen == SCR_TIMELINE || activeScreen == SCR_PRODUCTION_LIST) && cfg.fbToken.length() > 0) {
+    static uint32_t lastDisplayProdPollMs = 0;
+    bool hasAct = false;
+    if (xSemaphoreTake(netState.mtx, 0) == pdTRUE) {
+      hasAct = netState.displayProd.hasActiveJob;
+      xSemaphoreGive(netState.mtx);
+    }
+    uint32_t intervalMs = hasAct ? 8000UL : 30000UL;
+    if ((millis() - lastDisplayProdPollMs) >= intervalMs) {
+      lastDisplayProdPollMs = millis();
+      enqueueNetJob(NET_JOB_FETCH_PRODUCTION, false);
     }
   }
 
